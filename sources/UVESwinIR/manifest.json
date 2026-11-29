@@ -1,0 +1,102 @@
+{
+  "id": "org.uveplayer.uveswinir",
+  "name": "UVESwinIR",
+  "version": "1.1.1",
+  "apiVersion": 1,
+  "minHostVersion": "1.1.6",
+  "type": "utility",
+  "description": {
+    "de": "SwinIR (Swin-Transformer zur Bildrestaurierung) für den Player: Echtzeit-Modus im laufenden Video – ein kleines, auf SwinIR trainiertes Netz schärft und säubert das Bild beim Vergrößern als GPU-Shader – und Standbild-Modus mit dem vollen SwinIR: das aktuelle Videobild oder eine Bilddatei wird ×2/×4 vergrößert und von Rauschen, Kompressionsartefakten und Unschärfe befreit (Vorher/Nachher, Speichern, Kopieren).",
+    "en": "SwinIR (Swin Transformer image restoration) for the player: a real-time mode in the playing video – a small network trained on SwinIR sharpens and cleans the picture when enlarging, as a GPU shader – and a still-picture mode with the full SwinIR: the current video frame or a picture file is enlarged ×2/×4 while noise, compression artefacts and blur are removed (before/after, save, copy)."
+  },
+  "author": "UVE Player (SwinIR by Jingyun Liang et al.)",
+  "license": "MIT (SwinIR models: Apache-2.0, ONNX Runtime: MIT, DirectML: Microsoft redistributable, see licenses/)",
+  "library": "uveswinir.dll",
+  "supportedPlatforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "requiredBackends": [
+    "mpv-user-shaders",
+    "plugin-events",
+    "plugin-commands"
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "main",
+        "title": {
+          "de": "SwinIR",
+          "en": "SwinIR"
+        },
+        "qml": "qrc:/uveswinir/SwinIRPanel.qml",
+        "location": "sidebar",
+        "defaultPlacement": "settings"
+      },
+      {
+        "id": "result",
+        "title": {
+          "de": "SwinIR – Vorher/Nachher",
+          "en": "SwinIR – before/after"
+        },
+        "qml": "qrc:/uveswinir/SwinIRResult.qml",
+        "location": "modal",
+        "modal": {
+          "scope": "player",
+          "mode": "movable",
+          "width": 980,
+          "height": 680
+        }
+      }
+    ],
+    "menu": [
+      {
+        "id": "realtime",
+        "title": {
+          "de": "SwinIR-Echtzeit an/aus",
+          "en": "SwinIR real time on/off"
+        }
+      },
+      {
+        "id": "frame",
+        "title": {
+          "de": "SwinIR: aktuelles Videobild verbessern",
+          "en": "SwinIR: enhance the current video frame"
+        }
+      },
+      {
+        "id": "file",
+        "title": {
+          "de": "SwinIR: Bilddatei verbessern …",
+          "en": "SwinIR: enhance a picture file …"
+        }
+      },
+      {
+        "id": "window",
+        "title": {
+          "de": "SwinIR: Ergebnisfenster",
+          "en": "SwinIR: result window"
+        }
+      }
+    ],
+    "hotkeys": [
+      {
+        "id": "realtime",
+        "title": {
+          "de": "SwinIR-Echtzeit an/aus",
+          "en": "SwinIR real time on/off"
+        },
+        "default": "Ctrl+Alt+R"
+      },
+      {
+        "id": "frame",
+        "title": {
+          "de": "SwinIR: Videobild verbessern",
+          "en": "SwinIR: enhance video frame"
+        },
+        "default": "Ctrl+Alt+I"
+      }
+    ]
+  }
+}
