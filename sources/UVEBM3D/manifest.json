@@ -1,0 +1,34 @@
+{
+  "id": "org.uveplayer.uvebm3d",
+  "name": "UVEBM3D",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minHostVersion": "1.1.6",
+  "type": "gpu-effect",
+  "description": {
+    "de": "BM3D-Entrauschen in Echtzeit auf der GPU: ähnliche Bildblöcke werden gesucht, gemeinsam im 3D-Frequenzraum gefiltert (Schwellwert + Wiener-Filter) und wieder zusammengesetzt. Entfernt Rauschen und Körnung, Kanten und feine Strukturen bleiben erhalten. Benötigt OpenGL 4.3 (Compute-Shader).",
+    "en": "Real-time BM3D denoising on the GPU: similar image blocks are found, filtered together in the 3D frequency domain (threshold + Wiener filter) and put back together. Removes noise and grain while edges and fine structure stay intact. Needs OpenGL 4.3 (compute shaders)."
+  },
+  "author": "UVE Player",
+  "license": "MIT",
+  "library": "uvebm3d.dll",
+  "supportedPlatforms": ["windows", "linux", "macos"],
+  "requiredBackends": ["mpv-user-shaders", "plugin-events", "plugin-commands"],
+  "contributes": {
+    "panels": [
+      {
+        "id": "main",
+        "title": { "de": "BM3D", "en": "BM3D" },
+        "qml": "qrc:/uvebm3d/Bm3dPanel.qml",
+        "location": "sidebar",
+        "defaultPlacement": "settings"
+      }
+    ],
+    "menu": [
+      { "id": "toggle", "title": { "de": "BM3D-Entrauschen an/aus", "en": "BM3D denoising on/off" } }
+    ],
+    "hotkeys": [
+      { "id": "toggle", "title": { "de": "BM3D-Entrauschen an/aus", "en": "BM3D denoising on/off" }, "default": "Ctrl+Alt+B" }
+    ]
+  }
+}
