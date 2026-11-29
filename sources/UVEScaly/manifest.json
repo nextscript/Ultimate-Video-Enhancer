@@ -1,0 +1,42 @@
+{
+  "id": "org.uveplayer.uvescaly",
+  "name": "UVEScaly",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minHostVersion": "1.1.6",
+  "type": "gpu-effect",
+  "description": {
+    "de": "Bildverbesserung nach WebScaly: Entrauschen und Debanding, dann Räumliche Details, Anime4K (neuronales Netz für Zeichentrick) oder FSRCNNX (neuronales Netz für Realfilm) beim Vergrößern, danach kontrastadaptives Schärfen, Lebendigkeit, Kontrast und Helligkeit. Mit Bildprofilen, Vergleichsansicht und automatischer Entlastung bei Überlast.",
+    "en": "Picture enhancement after WebScaly: denoise and deband, then Spatial Detail, Anime4K (neural network for animation) or FSRCNNX (neural network for live action) when enlarging, followed by contrast-adaptive sharpening, vibrance, contrast and brightness. With picture presets, a comparison view and automatic load reduction."
+  },
+  "author": "UVE Player (port of WebScaly by the WebScaly contributors)",
+  "license": "MIT (Anime4K shaders: MIT, FSRCNNX shader: LGPL-3.0, see licenses/)",
+  "library": "uvescaly.dll",
+  "supportedPlatforms": ["windows", "linux", "macos"],
+  "requiredBackends": ["mpv-user-shaders", "plugin-events", "plugin-commands"],
+  "contributes": {
+    "panels": [
+      {
+        "id": "main",
+        "title": { "de": "Scaly", "en": "Scaly" },
+        "qml": "qrc:/uvescaly/ScalyPanel.qml",
+        "location": "sidebar",
+        "defaultPlacement": "settings"
+      }
+    ],
+    "menu": [
+      { "id": "toggle", "title": { "de": "UVEScaly an/aus", "en": "UVEScaly on/off" } },
+      { "id": "compare", "title": { "de": "UVEScaly: Vergleich Original/verbessert", "en": "UVEScaly: compare original/enhanced" } },
+      { "id": "engine", "title": { "de": "UVEScaly: nächstes Verfahren", "en": "UVEScaly: next engine" } },
+      { "id": "preset-anime", "title": { "de": "UVEScaly-Profil: Anime", "en": "UVEScaly preset: Anime" } },
+      { "id": "preset-live", "title": { "de": "UVEScaly-Profil: Realfilm", "en": "UVEScaly preset: Live action" } },
+      { "id": "preset-rescue", "title": { "de": "UVEScaly-Profil: Niedrige Auflösung retten", "en": "UVEScaly preset: Low-res rescue" } },
+      { "id": "preset-battery", "title": { "de": "UVEScaly-Profil: Akkuschonend", "en": "UVEScaly preset: Battery friendly" } }
+    ],
+    "hotkeys": [
+      { "id": "toggle", "title": { "de": "UVEScaly an/aus", "en": "UVEScaly on/off" }, "default": "Ctrl+Alt+E" },
+      { "id": "compare", "title": { "de": "UVEScaly: Vergleich", "en": "UVEScaly: comparison" }, "default": "Ctrl+Alt+V" },
+      { "id": "engine", "title": { "de": "UVEScaly: nächstes Verfahren", "en": "UVEScaly: next engine" }, "default": "Ctrl+Alt+N" }
+    ]
+  }
+}
