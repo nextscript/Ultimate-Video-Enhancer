@@ -52,12 +52,12 @@
       "strength": 0.15,
       "denoise": 0.22,
       "deband": 0.43,
-      "vibrance": -0.42,
+      "vibrance": 0.04,
       "contrast": -0.03,
-      "brightness": 0.42,
+      "brightness": 0.18,
       "linearRgbEnabled": true,
-      "linearExposureEV": -0.05,
-      "displayGamma": 0.6
+      "linearExposureEV": 0.2,
+      "displayGamma": 0.85
     },
     "sites": [],
     "presets": [],
