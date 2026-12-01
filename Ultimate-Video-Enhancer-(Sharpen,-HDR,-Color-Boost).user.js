@@ -3,7 +3,7 @@
 // @name:de      Ultimate Video Enhancer (Schärfe, HDR, Farben)
 // @namespace    gvf
 // @author       Freak288
-// @version      1.17.7
+// @version      1.17.8
 // @description  Instantly improve every video on any website. Adds real-time sharpening, HDR boost, better colors and contrast to all HTML5 videos.
 // @description:de  Verbessert sofort jedes Video auf jeder Website. Fügt Schärfe, HDR, bessere Farben und Kontrast in Echtzeit hinzu – für alle HTML5-Videos.
 // @match        *://*/*
@@ -19082,6 +19082,29 @@ if ('lutProfile' in obj) {
         return f;
     }
 
+    // (1.17.8) Dark & Moody curve as a table instead of type="gamma".
+    // The gamma curve mapped white to ~0.945 and does not clamp its input, so
+    // near-white areas that earlier stages had pushed past 1.0 (and that showed as
+    // clean white) were pulled back down unevenly. The video's compression blocks
+    // then appeared as dark/grey fragments in bright backgrounds. The table clamps
+    // its input to 0..1, keeps white at 1.0 and eases the darkening out towards
+    // the highlights, so shadows and mids keep the moody look.
+    function mkMoodyTable(ch, amp, exp, off) {
+        const N = 64;
+        const vals = [];
+        for (let i = 0; i <= N; i++) {
+            const x = i / N;
+            const moody = clamp(amp * Math.pow(x, exp) + off, 0, 1);
+            const t = clamp((x - 0.6) / 0.4, 0, 1);
+            const w = t * t * (3 - 2 * t); // smoothstep 0.6..1.0
+            vals.push((moody * (1 - w) + x * w).toFixed(4));
+        }
+        const f = document.createElementNS(svgNS, ch);
+        f.setAttribute('type', 'table');
+        f.setAttribute('tableValues', vals.join(' '));
+        return f;
+    }
+
     function mkOffsetCT(inId, outId, offset) {
         const ct = document.createElementNS(svgNS, 'feComponentTransfer');
         ct.setAttribute('in', inId);
@@ -19905,9 +19928,9 @@ if ('lutProfile' in obj) {
             ct.setAttribute('in', last);
             ct.setAttribute('result', 'r1');
             const ms = GVF_MOODY_SETTINGS;
-            ct.appendChild(mkGamma('feFuncR', ms.svgAmplitude.r, ms.svgExponent.r, ms.svgOffset));
-            ct.appendChild(mkGamma('feFuncG', ms.svgAmplitude.g, ms.svgExponent.g, ms.svgOffset));
-            ct.appendChild(mkGamma('feFuncB', ms.svgAmplitude.b, ms.svgExponent.b, ms.svgOffset));
+            ct.appendChild(mkMoodyTable('feFuncR', ms.svgAmplitude.r, ms.svgExponent.r, ms.svgOffset));
+            ct.appendChild(mkMoodyTable('feFuncG', ms.svgAmplitude.g, ms.svgExponent.g, ms.svgOffset));
+            ct.appendChild(mkMoodyTable('feFuncB', ms.svgAmplitude.b, ms.svgExponent.b, ms.svgOffset));
             filter.appendChild(ct);
 
             const sat = document.createElementNS(svgNS, 'feColorMatrix');
