@@ -2,7 +2,7 @@
 
 <a href="https://greasyfork.org/en/scripts/561189-ultimate-video-enhancer-sharpen-hdr-color-boost?locale_override=1" target="_blank">Ultimate Video Enhancer &#40;Sharpen, HDR, Color Boost&#41;</a>
 
-<p><b>Userscript version:</b> 1.17.6</p>
+<p><b>Userscript version:</b> 1.18.0</p>
 
 <hr>
 
