@@ -1,4 +1,4 @@
-# UVE Manager 1.1.2
+# UVE Manager 1.1.3
 
 ![GUI](screen.PNG)
 
@@ -7,15 +7,15 @@ for Windows, macOS and Linux. Since 1.0.3 the editor is a multi-track timeline.
 
 ## Downloads
 
-All packages are attached to the [GitHub release](https://github.com/nextscript/Ultimate-Video-Enhancer/releases/tag/1.1.2)
+All packages are attached to the [GitHub release](https://github.com/nextscript/Ultimate-Video-Enhancer/releases/tag/1.1.3)
 and built automatically by `.github/workflows/release.yml`:
 
 | System | Package |
 |---|---|
-| Windows x64 | `UVE-Manager-1.1.2-setup.exe` (installer) or `UVE-Manager-1.1.2-portable.exe` (portable, ships FFmpeg) |
-| macOS Apple Silicon | `UVE-Manager-1.1.2-mac-arm64.dmg` / `.zip` |
-| macOS Intel | `UVE-Manager-1.1.2-mac-x64.dmg` / `.zip` |
-| Linux x64 | `UVE-Manager-1.1.2-linux-x86_64.AppImage` / `UVE-Manager-1.1.2-linux-x64.tar.gz` |
+| Windows x64 | `UVE-Manager-1.1.3-setup.exe` (installer) or `UVE-Manager-1.1.3-portable.exe` (portable, ships FFmpeg) |
+| macOS Apple Silicon | `UVE-Manager-1.1.3-mac-arm64.dmg` / `.zip` |
+| macOS Intel | `UVE-Manager-1.1.3-mac-x64.dmg` / `.zip` |
+| Linux x64 | `UVE-Manager-1.1.3-linux-x86_64.AppImage` / `UVE-Manager-1.1.3-linux-x64.tar.gz` |
 
 - **macOS:** the app is not notarized – open it the first time with right click → *Open*
   (or `xattr -cr "/Applications/UVE Manager.app"`). FFmpeg must be installed, e.g. `brew install ffmpeg`.
@@ -119,6 +119,7 @@ All shortcuts can be changed in Settings → Keyboard shortcuts.
 - `docs/BUILD.md`: build instructions per platform and the release workflow
 - `docs/PROJECT_SCHEMA.md`: the `.uveproj` project format (schema version 2, timeline)
 - `docs/TRANSITIONS.md`: transition geometry shared by preview and export
+- `CHANGELOG_1.1.3.md`: changes since 1.1.2 (the app updater verifies the installer checksum before starting it)
 - `CHANGELOG_1.1.2.md`: changes since 1.1.1 (instant MKV sound in the preview, crackle-free 5.1 down-mix, Sofort-Render)
 - `CHANGELOG_1.1.1.md`: changes since 1.1.0 (Real-ESRGAN / Real-CUGAN fixes for the real Video2X build)
 - `CHANGELOG_1.1.0.md`: changes since 1.0.9 (Real-CUGAN noise-level fix; summary of the Video2X releases)

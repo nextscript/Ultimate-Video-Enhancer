@@ -12,9 +12,10 @@ import { installRve, latestBackendRelease, rveDir } from './rve';
 import { readJson } from './util';
 import { getPrefs } from './store';
 import { installFfmpeg, latestFfmpegRelease, toolsStatus } from './tools';
-import { compareVersions, download, fetchJson } from './util';
+import { compareVersions, download, fetchJson, sha256 } from './util';
+import { expectedAssetHash } from '../shared/update-integrity';
 
-interface GhRelease { tag_name: string; name: string; body: string; html_url: string; draft: boolean; prerelease: boolean; assets: { name: string; browser_download_url: string; size: number }[] }
+interface GhRelease { tag_name: string; name: string; body: string; html_url: string; draft: boolean; prerelease: boolean; assets: { name: string; browser_download_url: string; size: number; digest?: string | null }[] }
 
 let last: UpdateCheckResult | null = null;
 let appRelease: GhRelease | null = null;
@@ -143,19 +144,30 @@ export async function applyUpdate(id: UpdateItem['id'], progress: (m: string, pc
         const asset = pickInstaller(rel);
         if (!asset) { await shell.openExternal(rel.html_url); return { ok: true, message: 'The release page was opened in your browser.' }; }
         if (process.platform !== 'win32') { await shell.openExternal(rel.html_url); return { ok: true, message: `The release page was opened in your browser – download ${asset.name} there.` }; }
+        // Integrity: the expected hash comes from the release's SHA256SUMS.txt (cross-checked with GitHub's asset
+        // digest when present). Without a matching entry nothing is saved or started.
+        const sumsAsset = rel.assets.find(a => a.name === 'SHA256SUMS.txt');
+        if (!sumsAsset) throw new Error('This release has no SHA256SUMS.txt – the update cannot be verified and was not installed. Download it from the release page instead.');
+        const sumsText = new TextDecoder().decode(await download(sumsAsset.browser_download_url, { maxBytes: 256 * 1024 }));
+        const expected = expectedAssetHash(asset, sumsText);
         const data = await download(asset.browser_download_url, {
             maxBytes: 800 * 1024 * 1024,
             onProgress: (r, t) => progress(`Downloading ${asset.name}… ${(r / 1048576).toFixed(0)} MB`, t ? r / t : 0)
         });
+        progress('Verifying checksum…', 1);
+        const got = sha256(data);
+        if (got !== expected) throw new Error(`Checksum mismatch for ${asset.name}: expected ${expected}, got ${got}. The download was discarded – nothing was installed.`);
         const pdir = portableDir();
         if (pdir) {
             const target = path.join(pdir, asset.name);
-            await fsp.writeFile(target, data);
+            await fsp.writeFile(target, data);   // verified above
             shell.showItemInFolder(target);
             return { ok: true, message: `The new portable version was saved to ${target}. Close UVE Manager, start that file and choose this folder (${pdir}) – your settings in "data" and the tools are kept.` };
         }
         const file = path.join(os.tmpdir(), `uve-manager-update-${Date.now()}-${asset.name.replace(/[^\w.-]/g, '_')}`);
-        await fsp.writeFile(file, data);
+        await fsp.writeFile(file, data, { flag: 'wx' });   // fresh file only, never into an existing one
+        // re-check what is on disk right before starting it
+        if (sha256(await fsp.readFile(file)) !== expected) { await fsp.rm(file, { force: true }); throw new Error('The saved installer no longer matches its checksum – it was deleted and not started.'); }
         spawn(file, [], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
         setTimeout(() => app.quit(), 800);
         return { ok: true, message: 'The installer was started. UVE Manager closes now.', restart: true };
