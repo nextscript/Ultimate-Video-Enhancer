@@ -1,0 +1,27 @@
+# Secrets / local configuration – never commit
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.json
+credentials.json
+plugin-build-secrets*
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Node / test tooling
+node_modules/
+coverage/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

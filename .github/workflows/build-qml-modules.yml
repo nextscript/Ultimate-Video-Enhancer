@@ -56,19 +56,31 @@ jobs:
           path: catalog
       - id: r
         name: Resolve package and sources
+        env:
+          # Eingaben nur über die Umgebung, nie direkt ins Skript: sonst könnte ein präparierter ZIP-Name Befehle ausführen
+          IN_ZIP_FILE: ${{ inputs.zip_file }}
+          IN_FORCE: ${{ inputs.force && '--force' || '' }}
         run: >
-          python3 -I .github/scripts/qml_modules.py resolve --zip-file "${{ inputs.zip_file }}" --catalog catalog
-          ${{ inputs.force && '--force' || '' }}
+          python3 -I .github/scripts/qml_modules.py resolve --zip-file "$IN_ZIP_FILE" --catalog catalog
+          $IN_FORCE
       - name: Summary
+        env:
+          IN_ZIP_FILE: ${{ inputs.zip_file }}
+          PLUGIN_ID: ${{ steps.r.outputs.plugin_id }}
+          VERSION: ${{ steps.r.outputs.version }}
+          SKIP: ${{ steps.r.outputs.skip }}
+          SOURCE_PATH: ${{ steps.r.outputs.source_path }}
+          QT_VERSION: ${{ steps.r.outputs.qt_version }}
+          MODULES: ${{ steps.r.outputs.modules }}
         run: |
           {
-            echo "### ${{ inputs.zip_file }} – ${{ steps.r.outputs.plugin_id }} ${{ steps.r.outputs.version }}"
-            if [ "${{ steps.r.outputs.skip }}" = "true" ]; then
+            echo "### $IN_ZIP_FILE – $PLUGIN_ID $VERSION"
+            if [ "$SKIP" = "true" ]; then
               echo "Alle QML-Module für Linux und macOS liegen schon im Paket – nichts zu tun."
             else
-              echo "Quellen \`${{ steps.r.outputs.source_path }}\`, Qt ${{ steps.r.outputs.qt_version }}"
+              echo "Quellen \`$SOURCE_PATH\`, Qt $QT_VERSION"
               echo ""
-              echo "Module: \`${{ steps.r.outputs.modules }}\`"
+              echo "Module: \`$MODULES\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -83,6 +95,7 @@ jobs:
       QT_VERSION: ${{ needs.resolve.outputs.qt_version }}
       SRC: plugin/${{ needs.resolve.outputs.source_path }}
       MODULES: ${{ needs.resolve.outputs.modules }}
+      KEY: ${{ matrix.key }}
     defaults:
       run:
         shell: bash
@@ -136,7 +149,7 @@ jobs:
           python3 -I - <<'EOF'
           import json, os, shutil, subprocess, sys
           from pathlib import Path
-          key = "${{ matrix.key }}"
+          key = os.environ["KEY"]
           for m in json.loads(os.environ["MODULES"]):
               rel = m["files"][key]
               name = Path(rel).name
@@ -149,7 +162,7 @@ jobs:
               print(f"{hits[0]} -> {dst}")
           EOF
           for f in $(find stage -type f); do
-            python3 -I ci/.github/scripts/qml_modules.py arch --module "$f" --key ${{ matrix.key }}
+            python3 -I ci/.github/scripts/qml_modules.py arch --module "$f" --key "$KEY"
             if [ "$RUNNER_OS" = "Linux" ]; then
               ldd "$f"
               if ldd "$f" | grep -q "not found"; then echo "::error::Nicht auflösbare Abhängigkeiten in $f"; exit 1; fi
@@ -171,12 +184,12 @@ jobs:
           python3 -I - <<'EOF' > checks.txt
           import json, os
           for m in json.loads(os.environ["MODULES"]):
-              print(f"{m['target']}\t{m['files']['${{ matrix.key }}']}\t{m.get('check','')}")
+              print(f"{m['target']}\t{m['files'][os.environ['KEY']]}\t{m.get('check','')}")
           EOF
           while IFS=$'\t' read -r target rel check; do
             dir="loadcheck/$target"
             mkdir -p "$dir"
-            cp "stage/${{ matrix.key }}/$rel" "$dir/"
+            cp "stage/$KEY/$rel" "$dir/"
             if [ "$RUNNER_OS" = "macOS" ]; then
               # Zum Laden hier das Qt des Runners statt des App-Bundles
               install_name_tool -add_rpath "$QT_ROOT_DIR/lib" "$dir/$(basename "$rel")"
@@ -191,7 +204,7 @@ jobs:
             set -e
             echo "$out" | tail -n 40
             if [ $rc -ne 0 ] || ! echo "$out" | grep -q "QMLMODULE_OK"; then
-              echo "::error title=Ladeprüfung $target (${{ matrix.key }})::$(echo "$out" | grep -E 'QMLMODULE|Cannot|failed|error' | tail -n 5 | tr '\n' ' ')"
+              echo "::error title=Ladeprüfung $target ($KEY)::$(echo "$out" | grep -E 'QMLMODULE|Cannot|failed|error' | tail -n 5 | tr '\n' ' ')"
               exit 1
             fi
           done < checks.txt
@@ -229,8 +242,9 @@ jobs:
         name: Assemble and verify package
         env:
           MODULES: ${{ needs.resolve.outputs.modules }}
+          ZIP_NAME: ${{ needs.resolve.outputs.zip_name }}
         run: >
-          python3 -I .github/scripts/qml_modules.py assemble --base "catalog/${{ needs.resolve.outputs.zip_name }}"
+          python3 -I .github/scripts/qml_modules.py assemble --base "catalog/$ZIP_NAME"
           --parts parts --modules "$MODULES" --out dist
       - uses: actions/upload-artifact@v4
         with:
@@ -239,10 +253,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0
       - name: Summary
+        env:
+          FILE: ${{ steps.zip.outputs.file }}
+          SHA256: ${{ steps.zip.outputs.sha256 }}
         run: |
           {
-            echo "### ${{ steps.zip.outputs.file }}"
-            echo "SHA-256 \`${{ steps.zip.outputs.sha256 }}\`"
+            echo "### $FILE"
+            echo "SHA-256 \`$SHA256\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
@@ -268,6 +285,7 @@ jobs:
           ZIP: ${{ needs.resolve.outputs.zip_name }}
           BASE_BLOB: ${{ needs.resolve.outputs.base_blob }}
           BRANCH: uve-player-plugins
+          RUN_INFO: ${{ github.workflow }} #${{ github.run_number }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -281,7 +299,7 @@ jobs:
             cp "new/$ZIP" "$ZIP"
             git add "$ZIP"
             if git diff --cached --quiet; then echo "$ZIP unverändert"; exit 0; fi
-            git commit -q -m "$ZIP: Windows, Linux und macOS" -m "QML-Module gebaut von ${{ github.workflow }} #${{ github.run_number }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+            git commit -q -m "$ZIP: Windows, Linux und macOS" -m "QML-Module gebaut von $RUN_INFO."
             if git push -q origin "HEAD:$BRANCH"; then
               echo "### $ZIP liegt jetzt in \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
               exit 0

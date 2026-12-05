@@ -87,21 +87,42 @@ jobs:
         name: Resolve package, sources and player
         env:
           SOURCE_TOKEN: ${{ secrets.PLUGIN_SOURCES_TOKEN }}
+          # Eingaben nur über die Umgebung, nie direkt ins Skript: sonst könnte ein präparierter ZIP-Name Befehle ausführen
+          IN_ZIP_FILE: ${{ inputs.zip_file }}
+          IN_PLUGIN_ID: ${{ inputs.plugin_id }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_SOURCE_REF: ${{ inputs.source_ref }}
+          IN_PLAYER_REF: ${{ inputs.player_ref }}
+          IN_REBUILD: ${{ inputs.rebuild && '--rebuild' || '' }}
         run: >
           python3 -I .github/scripts/plugin_build.py resolve
-          --zip-file "${{ inputs.zip_file }}" --id "${{ inputs.plugin_id }}" --version "${{ inputs.version }}"
-          --source-ref "${{ inputs.source_ref }}" --player-ref "${{ inputs.player_ref }}"
-          ${{ inputs.rebuild && '--rebuild' || '' }}
+          --zip-file "$IN_ZIP_FILE" --id "$IN_PLUGIN_ID" --version "$IN_VERSION"
+          --source-ref "$IN_SOURCE_REF" --player-ref "$IN_PLAYER_REF"
+          $IN_REBUILD
       - name: Summary
+        env:
+          ZIP_NAME: ${{ steps.r.outputs.zip_name }}
+          PLUGIN_ID: ${{ steps.r.outputs.plugin_id }}
+          VERSION: ${{ steps.r.outputs.version }}
+          MODE: ${{ steps.r.outputs.mode }}
+          BUILD_TARGETS: ${{ steps.r.outputs.build_targets }}
+          SOURCE_PATH: ${{ steps.r.outputs.source_path }}
+          SOURCE_REF: ${{ steps.r.outputs.source_ref }}
+          SOURCE_SHA: ${{ steps.r.outputs.source_sha }}
+          TARGET: ${{ steps.r.outputs.target }}
+          PLAYER_REF: ${{ steps.r.outputs.player_ref }}
+          PLAYER_SHA: ${{ steps.r.outputs.player_sha }}
+          QT_VERSION: ${{ steps.r.outputs.qt_version }}
+          LIBRARIES: ${{ steps.r.outputs.libraries }}
         run: |
           {
-            echo "### ${{ steps.r.outputs.zip_name }} – ${{ steps.r.outputs.plugin_id }} ${{ steps.r.outputs.version }}"
+            echo "### $ZIP_NAME – $PLUGIN_ID $VERSION"
             echo "| | |"
             echo "|---|---|"
-            echo "| Modus | **${{ steps.r.outputs.mode }}** – gebaut: ${{ steps.r.outputs.build_targets }} |"
-            echo "| Quellen | \`${{ steps.r.outputs.source_path }}\` (${{ steps.r.outputs.source_ref }} → \`${{ steps.r.outputs.source_sha }}\`), Ziel \`${{ steps.r.outputs.target }}\` |"
-            echo "| Player | ${{ steps.r.outputs.player_ref }} → \`${{ steps.r.outputs.player_sha }}\`, Qt ${{ steps.r.outputs.qt_version }} |"
-            echo "| Module | \`${{ steps.r.outputs.libraries }}\` |"
+            echo "| Modus | **$MODE** – gebaut: $BUILD_TARGETS |"
+            echo "| Quellen | \`$SOURCE_PATH\` ($SOURCE_REF → \`$SOURCE_SHA\`), Ziel \`$TARGET\` |"
+            echo "| Player | $PLAYER_REF → \`$PLAYER_SHA\`, Qt $QT_VERSION |"
+            echo "| Module | \`$LIBRARIES\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -115,6 +136,10 @@ jobs:
       QT_VERSION: ${{ needs.resolve.outputs.qt_version }}
       SRC: plugin/${{ needs.resolve.outputs.source_path }}
       TARGET: ${{ needs.resolve.outputs.target }}
+      KEY: ${{ matrix.key }}
+      MODE: ${{ needs.resolve.outputs.mode }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      PLAYER_REPO: ${{ needs.resolve.outputs.player_repo }}
     defaults:
       run:
         shell: bash
@@ -146,7 +171,7 @@ jobs:
         run: |
           py=python3; command -v python3 >/dev/null || py=python
           if [ -f "$SRC/manifest.json" ]; then
-            $py -I ci/.github/scripts/plugin_build.py set-version --manifest "$SRC/manifest.json" --version "${{ needs.resolve.outputs.version }}"
+            $py -I ci/.github/scripts/plugin_build.py set-version --manifest "$SRC/manifest.json" --version "$VERSION"
           fi
 
       # ---- Toolchain und Qt wie im Release-Workflow des Players
@@ -160,9 +185,11 @@ jobs:
       - name: Install Qt (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          QT_CACHE_HIT: ${{ steps.qtcache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = "Stop"
-          if ("${{ steps.qtcache.outputs.cache-hit }}" -ne "true") {
+          if ($env:QT_CACHE_HIT -ne "true") {
             New-Item -ItemType Directory -Force player/deps/tools | Out-Null
             Invoke-WebRequest "https://github.com/ip7z/7zip/releases/download/26.05/7zr.exe" -OutFile player/deps/tools/7zr.exe
             python -I player/scripts/fetch-qt.py $env:QT_VERSION C:/Qt
@@ -201,9 +228,10 @@ jobs:
         if: needs.resolve.outputs.build_secrets != ''
         env:
           PLUGIN_BUILD_SECRETS: ${{ secrets.PLUGIN_BUILD_SECRETS }}
+          BUILD_SECRET_NAMES: ${{ needs.resolve.outputs.build_secrets }}
         run: |
           py=python3; command -v python3 >/dev/null || py=python
-          $py -I ci/.github/scripts/plugin_build.py secrets-header --names "${{ needs.resolve.outputs.build_secrets }}" --out "$RUNNER_TEMP/uve_build_secrets.h"
+          $py -I ci/.github/scripts/plugin_build.py secrets-header --names "$BUILD_SECRET_NAMES" --out "$RUNNER_TEMP/uve_build_secrets.h"
           echo "SECRETS_HEADER=$RUNNER_TEMP/uve_build_secrets.h" >> "$GITHUB_ENV"
 
       # ---- Build: nur das Plugin-Modul. Der Pfad zur PluginApi.h geht über die üblichen Variablen
@@ -212,7 +240,7 @@ jobs:
         run: |
           api="$PWD/player/src/plugins"
           common=(-DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DUVE_PLAYER_DIR="$PWD/player" -DUVE_PLAYER_SOURCE="$PWD/player"
-                  -DHOST_PLUGIN_API_DIR="$api" -DUVE_TARGET_KEY=${{ matrix.key }} -DBUILD_TESTING=OFF)
+                  -DHOST_PLUGIN_API_DIR="$api" -DUVE_TARGET_KEY="$KEY" -DBUILD_TESTING=OFF)
           if [ "$RUNNER_OS" = "Windows" ]; then
             win=()
             [ -n "$SECRETS_HEADER" ] && win=(-DCMAKE_CXX_FLAGS_INIT="/FI\"$(cygpath -w "$SECRETS_HEADER")\"")
@@ -227,7 +255,7 @@ jobs:
       - name: Build
         run: |
           cmake --build build --config Release --parallel --target "$TARGET"
-          if [ "${{ needs.resolve.outputs.mode }}" = "full" ]; then cmake --build build --config Release --parallel; fi
+          if [ "$MODE" = "full" ]; then cmake --build build --config Release --parallel; fi
       - name: Tests
         if: needs.resolve.outputs.run_tests == 'true'
         env:
@@ -241,14 +269,14 @@ jobs:
           PKG_DIR: ${{ needs.resolve.outputs.package_dir }}
         run: |
           py=python3; command -v python3 >/dev/null || py=python
-          rel=$($py -I -c "import json,os;print(json.loads(os.environ['LIBRARIES'])['${{ matrix.key }}'])")
+          rel=$($py -I -c "import json,os;print(json.loads(os.environ['LIBRARIES'])[os.environ['KEY']])")
           mkdir -p stage
-          if [ "${{ needs.resolve.outputs.mode }}" = "full" ]; then
+          if [ "$MODE" = "full" ]; then
             # Plugin legt seinen fertigen Ordner selbst an (packageDir), Modul unter dem Pfad aus "libraries"
             cp -R "build/$PKG_DIR/." stage/
             [ -f "stage/$rel" ] || { echo "::error::Build hat $rel nicht in build/$PKG_DIR erzeugt"; find stage -type f; exit 1; }
           else
-            $py -I ci/.github/scripts/plugin_build.py locate --target "$TARGET" --key ${{ matrix.key }} --roots "build,plugin" | tee locate.txt
+            $py -I ci/.github/scripts/plugin_build.py locate --target "$TARGET" --key "$KEY" --roots "build,plugin" | tee locate.txt
             built=$(sed -n 's/^path=//p' locate.txt)
             rel=$(basename "$rel")
             cp "$built" "stage/$rel"
@@ -256,17 +284,21 @@ jobs:
           echo "module=$PWD/stage/$rel" >> "$GITHUB_OUTPUT"
       - name: Remove build rpath (macOS)
         if: runner.os == 'macOS'
+        env:
+          MODULE: ${{ steps.mod.outputs.module }}
         run: |
           # Der absolute Qt-Pfad des Runners gehört nicht ins Paket; im Player kommt Qt aus dem App-Bundle
-          m="${{ steps.mod.outputs.module }}"
+          m="$MODULE"
           for p in $(otool -l "$m" | awk '/cmd LC_RPATH/{getline; getline; print $2}'); do install_name_tool -delete_rpath "$p" "$m"; done
           install_name_tool -add_rpath @executable_path/../Frameworks "$m"
           codesign --force --sign - "$m"
           otool -l "$m" | grep -A2 LC_RPATH || echo "no LC_RPATH"
       - name: Check architecture
+        env:
+          MODULE: ${{ steps.mod.outputs.module }}
         run: |
           py=python3; command -v python3 >/dev/null || py=python
-          $py -I ci/.github/scripts/plugin_build.py arch --module "${{ steps.mod.outputs.module }}" --key ${{ matrix.key }}
+          $py -I ci/.github/scripts/plugin_build.py arch --module "$MODULE" --key "$KEY"
 
       # ---- Laufzeitabhängigkeiten im Ziel-Player: Modul mit den Qt-Bibliotheken des veröffentlichten Players laden
       - name: Build load check
@@ -284,7 +316,7 @@ jobs:
           TAG: ${{ needs.resolve.outputs.player_release }}
           V: ${{ needs.resolve.outputs.player_version }}
         run: |
-          base="https://github.com/${{ needs.resolve.outputs.player_repo }}/releases/download/$TAG"
+          base="https://github.com/$PLAYER_REPO/releases/download/$TAG"
           mkdir -p player-release && cd player-release
           case "$RUNNER_OS" in
             Windows) asset="UVE-Player-$V-portable.zip" ;;
@@ -319,7 +351,7 @@ jobs:
             echo "$out"
             if [ $rc -ne 0 ]; then
               msg=$(echo "$out" | grep -viE 'looking at|checking directory|loaded library|Trying\.\.\.' | tail -n 25 | awk '{gsub(/%/,"%25"); printf "%s%%0A", $0}')
-              echo "::error title=Ladeprüfung ${{ matrix.key }} (exit $rc)::$msg"
+              echo "::error title=Ladeprüfung $KEY (exit $rc)::$msg"
               exit 1
             fi
           }
@@ -359,6 +391,10 @@ jobs:
   package:
     needs: [resolve, build]
     runs-on: ubuntu-latest
+    env:
+      MODE: ${{ needs.resolve.outputs.mode }}
+      CATALOG_SHA: ${{ needs.resolve.outputs.catalog_sha }}
+      ZIP_NAME: ${{ needs.resolve.outputs.zip_name }}
     outputs:
       artifact: ${{ steps.zip.outputs.name }}
     steps:
@@ -374,20 +410,26 @@ jobs:
       - name: Fetch uploaded package
         if: needs.resolve.outputs.mode == 'insert'
         run: |
-          git fetch -q --depth 1 origin "${{ needs.resolve.outputs.catalog_sha }}"
-          git show "${{ needs.resolve.outputs.catalog_sha }}:${{ needs.resolve.outputs.zip_name }}" > base.zip
+          git fetch -q --depth 1 origin "$CATALOG_SHA"
+          git show "$CATALOG_SHA:$ZIP_NAME" > base.zip
           ls -l base.zip
       - id: zip
         name: Assemble and verify package
         env:
           LIBRARIES: ${{ needs.resolve.outputs.libraries }}
+          PLUGIN_ID: ${{ needs.resolve.outputs.plugin_id }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PACKAGE: ${{ needs.resolve.outputs.package }}
+          TARGETS: ${{ needs.resolve.outputs.targets }}
+          BUILD_TARGETS: ${{ needs.resolve.outputs.build_targets }}
+          BASE_ZIP_ARG: ${{ needs.resolve.outputs.mode == 'insert' && '--base-zip base.zip' || '' }}
         run: >
           python3 -I .github/scripts/plugin_build.py assemble --parts parts
-          --id "${{ needs.resolve.outputs.plugin_id }}" --version "${{ needs.resolve.outputs.version }}"
-          --package "${{ needs.resolve.outputs.package }}" --targets "${{ needs.resolve.outputs.targets }}"
-          --built "${{ needs.resolve.outputs.build_targets }}" --zip-name "${{ needs.resolve.outputs.zip_name }}"
+          --id "$PLUGIN_ID" --version "$VERSION"
+          --package "$PACKAGE" --targets "$TARGETS"
+          --built "$BUILD_TARGETS" --zip-name "$ZIP_NAME"
           --libraries "$LIBRARIES"
-          ${{ needs.resolve.outputs.mode == 'insert' && '--base-zip base.zip' || '' }} --out dist
+          $BASE_ZIP_ARG --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.zip.outputs.name }}
@@ -395,10 +437,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0   # das ZIP ist schon komprimiert
       - name: Summary
+        env:
+          FILE: ${{ steps.zip.outputs.file }}
+          SHA256: ${{ steps.zip.outputs.sha256 }}
         run: |
           {
-            echo "### ${{ steps.zip.outputs.file }}"
-            echo "SHA-256 \`${{ steps.zip.outputs.sha256 }}\`"
+            echo "### $FILE"
+            echo "SHA-256 \`$SHA256\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
@@ -424,6 +469,8 @@ jobs:
           ZIP: ${{ needs.resolve.outputs.zip_name }}
           BASE_BLOB: ${{ needs.resolve.outputs.base_blob }}
           BRANCH: ${{ needs.resolve.outputs.catalog_branch }}
+          MODE: ${{ needs.resolve.outputs.mode }}
+          RUN_INFO: ${{ github.workflow }} #${{ github.run_number }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -438,7 +485,7 @@ jobs:
             cp "new/$ZIP" "$ZIP"
             git add "$ZIP"
             if git diff --cached --quiet; then echo "$ZIP unverändert"; exit 0; fi
-            git commit -q -m "$ZIP: Windows, Linux und macOS" -m "Gebaut von ${{ github.workflow }} #${{ github.run_number }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}), Modus ${{ needs.resolve.outputs.mode }}."
+            git commit -q -m "$ZIP: Windows, Linux und macOS" -m "Gebaut von $RUN_INFO, Modus $MODE."
             if git push -q origin "HEAD:$BRANCH"; then
               echo "### $ZIP liegt jetzt in \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
               exit 0
