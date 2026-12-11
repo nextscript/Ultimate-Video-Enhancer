@@ -475,7 +475,7 @@ public:
     QString pluginDataDir(const QString &) const override { return m_dataDir; }
     void setShaderStage(const QString &, const QString &) override {}
     void showOsd(const QString &, int) override {}
-    void log(const QString &, const QString &, const QString &) override {}
+    void log(const QString &, const QString &level, const QString &m) override { if (level == "warning" || m.contains("yt-dlp")) qInfo("%s", qPrintable(m)); }
     QString currentMediaPath() const override { return path; }
     double currentPosition() const override { return position(); }
     bool isPaused() const override { return paused; }
@@ -736,6 +736,40 @@ private slots:
         }
     }
 
+    // yt-dlp for YouTube shares: the player's (auto-updated) copy, not an old bundled one
+    void playerYtdlp()
+    {
+#ifdef Q_OS_WIN
+        const QString exe = "yt-dlp.exe";
+#else
+        const QString exe = "yt-dlp";
+#endif
+        QTemporaryDir tmp;
+        const auto touch = [](const QString &file, const QString &ver) {
+            QDir().mkpath(QFileInfo(file).absolutePath());
+            QFile f(file); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("x"); f.close();
+            QFile v(QFileInfo(file).absolutePath() + "/version.json"); QVERIFY(v.open(QIODevice::WriteOnly));
+            v.write(QByteArray("{\"version\":\"") + ver.toUtf8() + "\"}");
+        };
+        // plugin data dir = <player data>/plugin-data/<id>; auto-updates in <player data>/tools/yt-dlp/<version>/
+        const QString data = tmp.filePath("data");
+        FakeHost h(data + "/plugin-data/" + WatchPartyController::kPluginId);
+        WatchPartyController c(&h);
+        const QString old = data + "/tools/yt-dlp/2026.01.01/" + exe, upd = data + "/tools/yt-dlp/2099.12.31/" + exe;
+        touch(old, "2026.01.01");
+        touch(upd, "2099.12.31");
+        QCOMPARE(c.playerYtdlp(), upd);                                    // newest auto-update wins over the bundled one
+        // mpv hands "script-opts" over as a map (node), not as a string
+        const QString chosen = tmp.filePath("player/" + exe);
+        touch(chosen, "1");
+        h.mpv["script-opts"] = QVariantMap{{"ytdl_hook-ytdl_path", chosen}};
+        QCOMPARE(c.playerYtdlp(), chosen);
+        h.mpv["script-opts"] = QString("foo=1,ytdl_hook-ytdl_path=" + chosen);
+        QCOMPARE(c.playerYtdlp(), chosen);
+        h.mpv["script-opts"] = QVariantMap{{"ytdl_hook-ytdl_path", tmp.filePath("missing/" + exe)}};
+        QCOMPARE(c.playerYtdlp(), upd);                                    // stale path: fall back to the newest copy
+    }
+
     void syncAndStream()
     {
         // WP_REAL_RELAYS=1 runs the same flow over the public Nostr relays instead of the local test relay
@@ -873,6 +907,49 @@ private slots:
         gh.rebase(); gh.base = 200;                                            // local seek by the guest
         QVERIFY2(wait([&] { return std::abs(gh.position() - hh.position()) < 0.5; }, 8000),
                  qPrintable(QString("host %1 guest %2").arg(hh.position()).arg(gh.position())));
+    }
+
+    // Opt-in (network + yt-dlp): Spotify link resolved by UVESpotify. yt-dlp must get the played address (YouTube /
+    // "ytdl://ytsearch1:…"), not the Spotify link (yt-dlp refuses that: DRM)
+    void hostRelaysResolvedSpotify_data()
+    {
+        QTest::addColumn<QString>("played");
+        QTest::addColumn<QString>("opened");
+        QTest::addColumn<QString>("format");
+        // "youtube": a quality from an earlier video that this one lacks → retried with the player's default
+        QTest::newRow("youtube") << QStringLiteral("https://www.youtube.com/watch?v=jNQXAC9IVRw") << QStringLiteral("edl://x") << QStringLiteral("987654");
+        QTest::newRow("ytsearch") << QStringLiteral("ytdl://ytsearch1:jawed me at the zoo") << QString() << QStringLiteral("bv*+ba/b");
+    }
+    void hostRelaysResolvedSpotify()
+    {
+        if (qEnvironmentVariable("WP_REAL_RELAYS") != QLatin1String("1")) QSKIP("set WP_REAL_RELAYS=1 for network tests");
+        const QString ytdlp = qEnvironmentVariable("WP_YTDLP", "C:/Program Files/UVE Player/tools/yt-dlp/yt-dlp.exe");
+        if (!QFileInfo::exists(ytdlp)) QSKIP("yt-dlp not found (WP_YTDLP)");
+        QFETCH(QString, played);
+        QFETCH(QString, opened);
+        QFETCH(QString, format);
+        FakeRelay relay;
+        QVERIFY(relay.start());
+        QTemporaryDir tmp;
+        const QJsonObject cfg{{"relays", relay.url()}, {"allowInsecureLoopback", true}};
+        FakeHost hh(tmp.filePath("h")), gh(tmp.filePath("g"));
+        hh.settings = cfg; gh.settings = cfg;
+        hh.mpv = {{"script-opts", QVariantMap{{"ytdl_hook-ytdl_path", ytdlp}}}, {"seekable", true}};
+        hh.mpv["ytdl-format"] = format;
+        if (!opened.isEmpty()) hh.mpv["stream-open-filename"] = opened;
+        WatchPartyController host(&hh), guest(&gh);
+        hh.controller = &host; gh.controller = &guest;
+        const auto wait = [](const std::function<bool()> &c, int ms) { QElapsedTimer t; t.start(); while (!c()) { if (t.elapsed() > ms) return false; QTest::qWait(50); } return true; };
+        host.createRoom("Kino", "Ana", false, QString());
+        QVERIFY(wait([&] { return host.inRoom(); }, 5000));
+        guest.joinRoom(host.roomId(), "Ben", QString());
+        QVERIFY(wait([&] { return guest.inRoom(); }, 15000));
+        host.setStreamAll(true);
+        hh.load(played, 19, QStringLiteral("https://open.spotify.com/track/49i1exiswOfRldfwqd6pzE"));
+        QVERIFY2(wait([&] { return gh.lastLoad.startsWith("http://127.0.0.1:"); }, 40000), qPrintable(host.status() + " / " + gh.lastLoad));
+        QVERIFY2(!host.status().contains("yt-dlp"), qPrintable(host.status()));
+        const QByteArray r = httpGet(gh.lastLoad, "bytes=0-99");
+        QVERIFY2(r.startsWith("HTTP/1.1 206") || r.startsWith("HTTP/1.1 200"), r.left(200).constData());
     }
 
     // Twitch already playing when the room is created: the room takes it over, guests open it and follow pause/play

@@ -68,6 +68,9 @@ public:
     WatchPartyController(uve::IPlayerHost *host, QObject *parent = nullptr);
     ~WatchPartyController() override;
 
+    // The yt-dlp the player uses: the path it gives mpv, else its newest copy (auto-update in the data dir or bundled)
+    QString playerYtdlp() const;
+
     QString language() const { return m_language; }
     void setLanguage(const QString &code);
     QString connState() const { return m_connState; }
@@ -170,6 +173,8 @@ private:
     void updateMediaWarning();
     void addChat(const QJsonObject &m);
     void startHostShare(bool force);
+    static constexpr const char *kDefaultYtdlFormat = "bv*+ba/b";   // the player's default ("ytdl-format")
+    void runYtdlp(const QString &ytdlp, const QStringList &args, const QString &format, const QString &page, bool live, bool force);
     void offerTunnel(const QUrl &video, const QUrl &audio, const QByteArray &ua, const QByteArray &referrer,
                      const QList<QPair<QByteArray, QByteArray>> &headers, bool live, bool force);
     void startTunnel(bool source);

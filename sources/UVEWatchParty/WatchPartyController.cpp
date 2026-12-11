@@ -17,6 +17,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <cmath>
 
 namespace uve::watchparty {
@@ -1330,7 +1331,9 @@ void WatchPartyController::startHostShare(bool force)
     if (isLocalFile(path)) { if (force) shareCurrentFile(); return; }
     const QUrl url(path);
     const QString scheme = url.scheme().toLower();
-    if (scheme != QLatin1String("http") && scheme != QLatin1String("https")) {
+    // "ytdl://…" (e.g. "ytdl://ytsearch1:Artist - Title" from UVESpotify): mpv hands it to yt-dlp, so do we
+    const bool ytdlInput = scheme == QLatin1String("ytdl");
+    if (!ytdlInput && scheme != QLatin1String("http") && scheme != QLatin1String("https")) {
         setStatus(text(QStringLiteral("Dieses Medium (%1) kann nicht weitergeleitet werden – die anderen öffnen den Link selbst."),
                        QStringLiteral("This medium (%1) cannot be relayed – the others open the link themselves.")).arg(scheme), true);
         return;
@@ -1343,7 +1346,8 @@ void WatchPartyController::startHostShare(bool force)
     static const QRegularExpression mediaLike(QStringLiteral("\\.(mp4|m4v|webm|mkv|mov|ts|m2ts|m3u8|m3u|mpd|mp3|m4a|aac|ogg|opus|flac|flv|avi)($|[?#/])"),
                                               QRegularExpression::CaseInsensitiveOption);
     const bool pathIsPage = !m_ownUrl.isEmpty() && path == m_ownUrl && !mediaLike.match(QUrl(path).path()).hasMatch();
-    const QString direct = opened.startsWith(QLatin1String("http")) ? opened
+    const QString direct = ytdlInput ? QString()
+                         : opened.startsWith(QLatin1String("http")) ? opened
                          : (opened.startsWith(QLatin1String("edl://")) || pathIsPage) ? QString() : path;
     if (!direct.isEmpty()) {
         QList<QPair<QByteArray, QByteArray>> headers;
@@ -1355,25 +1359,56 @@ void WatchPartyController::startHostShare(bool force)
         offerTunnel(QUrl(direct), QUrl(), get("user-agent").toString().toLatin1(), get("referrer").toString().toLatin1(), headers, live, force);
         return;
     }
-    // YouTube & co. (separate video and audio): ask yt-dlp – the one the player uses – for the real addresses
-    QString ytdlp;
-    for (const QString &opt : get("script-opts").toString().split(QLatin1Char(',')))
-        if (opt.startsWith(QLatin1String("ytdl_hook-ytdl_path="))) ytdlp = opt.mid(20);
-    if (ytdlp.isEmpty()) ytdlp = QCoreApplication::applicationDirPath() + QStringLiteral("/tools/yt-dlp/yt-dlp")
-#ifdef Q_OS_WIN
-                                 + QStringLiteral(".exe")
-#endif
-        ;
-    const QString page = m_ownUrl.isEmpty() ? path : m_ownUrl;
-    QString format = get("ytdl-format").toString();
-    if (format.isEmpty()) format = QStringLiteral("bv*+ba/b");
-    auto *p = new QProcess(this);
+    // YouTube & co. (separate video and audio): ask yt-dlp – the one the player uses (kept up to date by the player) –
+    // for the real addresses
+    const QString ytdlp = playerYtdlp();
+    if (ytdlp.isEmpty()) {
+        setStatus(text(QStringLiteral("yt-dlp wurde nicht gefunden – der Stream kann nicht vorbereitet werden."),
+                       QStringLiteral("yt-dlp was not found – the stream cannot be prepared.")), true);
+        return;
+    }
+    // Same proxy as the player's own yt-dlp (mpv option "ytdl-raw-options", key "proxy")
+    QString proxy;
+    {
+        const QVariant raw = get("ytdl-raw-options");
+        if (raw.typeId() == QMetaType::QVariantMap) proxy = raw.toMap().value(QStringLiteral("proxy")).toString();
+        else for (const QString &opt : raw.toString().split(QLatin1Char(',')))
+            if (opt.startsWith(QLatin1String("proxy="))) proxy = opt.mid(6);
+    }
+    // yt-dlp gets exactly what the player handed to mpv: the played address, NOT the original link – a site plugin
+    // may have resolved it (UVESpotify: Spotify link → YouTube / "ytdl://ytsearch1:…"; Spotify itself is DRM).
+    const QString page = ytdlInput ? path.mid(7) : path;
+    // Format like the player (mpv option "ytdl-format"); only a real text value counts
+    const QVariant fmt = get("ytdl-format");
+    const QString format = fmt.typeId() == QMetaType::QString ? fmt.toString() : QString();
+    QStringList args{QStringLiteral("-J"), QStringLiteral("--no-playlist"), QStringLiteral("--no-warnings")};
+    if (!proxy.isEmpty()) args << QStringLiteral("--proxy") << proxy;
     m_sharing = true;
     setStatus(text(QStringLiteral("Stream wird für den Raum vorbereitet …"), QStringLiteral("Preparing the stream for the room …")));
-    connect(p, &QProcess::finished, this, [this, p, live, force](int code, QProcess::ExitStatus) {
+    runYtdlp(ytdlp, args, format.isEmpty() ? QString::fromLatin1(kDefaultYtdlFormat) : format, page, live, force);
+}
+
+void WatchPartyController::runYtdlp(const QString &ytdlp, const QStringList &args, const QString &format, const QString &page,
+                                   bool live, bool force)
+{
+    auto *p = new QProcess(this);
+    if (m_host) m_host->log(QString::fromLatin1(kPluginId), QStringLiteral("info"),
+                            QStringLiteral("watch party: yt-dlp %1 -f %2 %3").arg(ytdlp, format, page));
+    connect(p, &QProcess::errorOccurred, this, [this, p, ytdlp](QProcess::ProcessError e) {
+        if (e != QProcess::FailedToStart) return;          // no "finished" follows: clean up here
         p->deleteLater();
         m_sharing = false;
-        const QJsonObject j = QJsonDocument::fromJson(p->readAllStandardOutput()).object();
+        if (m_host) m_host->log(QString::fromLatin1(kPluginId), QStringLiteral("warning"), QStringLiteral("watch party: yt-dlp could not be started: ") + ytdlp);
+        setStatus(text(QStringLiteral("Stream konnte nicht vorbereitet werden (yt-dlp startet nicht)."), QStringLiteral("The stream could not be prepared (yt-dlp does not start).")), true);
+    });
+    connect(p, &QProcess::finished, this, [this, p, ytdlp, args, format, page, live, force](int code, QProcess::ExitStatus) {
+        p->deleteLater();
+        QJsonObject j = QJsonDocument::fromJson(p->readAllStandardOutput()).object();
+        // Searches ("ytsearch1:…") come back as a playlist: the first hit is the medium
+        if (!j.contains(QLatin1String("url")) && !j.contains(QLatin1String("requested_formats"))) {
+            const QJsonArray entries = j.value("entries").toArray();
+            if (!entries.isEmpty()) j = entries.first().toObject();
+        }
         QUrl video, audio;
         QJsonObject headersObj = j.value("http_headers").toObject();
         const QJsonArray req = j.value("requested_formats").toArray();
@@ -1385,9 +1420,19 @@ void WatchPartyController::startHostShare(bool force)
         }
         if (!video.isValid()) video = QUrl(j.value("url").toString());
         if (code != 0 || !video.isValid() || video.isEmpty()) {
+            const QString err = QString::fromUtf8(p->readAllStandardError()).trimmed();
+            if (m_host) m_host->log(QString::fromLatin1(kPluginId), QStringLiteral("warning"),
+                                    QStringLiteral("watch party: yt-dlp failed (%1): ").arg(code) + err.left(600));
+            // A quality chosen for an earlier video may not exist for this one: once more with the player's default
+            if (format != QLatin1String(kDefaultYtdlFormat) && err.contains(QLatin1String("format is not available"), Qt::CaseInsensitive)) {
+                runYtdlp(ytdlp, args, QString::fromLatin1(kDefaultYtdlFormat), page, live, force);
+                return;
+            }
+            m_sharing = false;
             setStatus(text(QStringLiteral("Stream konnte nicht vorbereitet werden (yt-dlp)."), QStringLiteral("The stream could not be prepared (yt-dlp).")), true);
             return;
         }
+        m_sharing = false;
         QList<QPair<QByteArray, QByteArray>> headers;
         QByteArray ua, referrer;
         for (auto it = headersObj.begin(); it != headersObj.end(); ++it) {
@@ -1397,7 +1442,66 @@ void WatchPartyController::startHostShare(bool force)
         }
         offerTunnel(video, audio, ua, referrer, headers, live || j.value("is_live").toBool(), force);
     });
-    p->start(ytdlp, {QStringLiteral("-J"), QStringLiteral("--no-playlist"), QStringLiteral("--no-warnings"), QStringLiteral("-f"), format, page});
+    p->start(ytdlp, QStringList(args) << QStringLiteral("-f") << format << page);
+}
+
+// The yt-dlp the player uses: the path it hands to mpv ("script-opts" ytdl_hook-ytdl_path – mpv returns that option
+// as a map, not as a string), otherwise the newest copy like the player picks it: its auto-updates in
+// <player data>/tools/yt-dlp/<version>/ or the bundled one in <app>/tools/yt-dlp/ (version.json decides).
+static QString toolVersion(const QString &dir)
+{
+    QFile f(QDir(dir).filePath(QStringLiteral("version.json")));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("version")).toString();
+}
+
+static int compareVersions(const QString &a, const QString &b)
+{
+    static const QRegularExpression sep(QStringLiteral("[^0-9]+"));
+    const QStringList pa = a.split(sep, Qt::SkipEmptyParts), pb = b.split(sep, Qt::SkipEmptyParts);
+    for (qsizetype i = 0; i < qMax(pa.size(), pb.size()); ++i) {
+        const qlonglong x = i < pa.size() ? pa[i].toLongLong() : 0, y = i < pb.size() ? pb[i].toLongLong() : 0;
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+QString WatchPartyController::playerYtdlp() const
+{
+#ifdef Q_OS_WIN
+    const QString exe = QStringLiteral("yt-dlp.exe");
+#else
+    const QString exe = QStringLiteral("yt-dlp");
+#endif
+    if (m_host) {
+        const QVariant opts = m_host->call(QString::fromLatin1(kPluginId), QStringLiteral("mpv.get"), {{"name", QStringLiteral("script-opts")}});
+        QString fromPlayer;
+        if (opts.typeId() == QMetaType::QVariantMap) fromPlayer = opts.toMap().value(QStringLiteral("ytdl_hook-ytdl_path")).toString();
+        else for (const QString &opt : opts.toString().split(QLatin1Char(',')))
+            if (opt.startsWith(QLatin1String("ytdl_hook-ytdl_path="))) fromPlayer = opt.mid(20);
+        if (!fromPlayer.isEmpty() && QFileInfo(fromPlayer).isFile()) return fromPlayer;
+    }
+    QString best, bestVer;
+    if (m_host) {
+        // plugin data dir = <player data>/plugin-data/<id>
+        const QString pluginData = m_host->pluginDataDir(QString::fromLatin1(kPluginId));
+        const QDir data(QDir::cleanPath(pluginData + QStringLiteral("/../../tools/yt-dlp")));
+        if (!pluginData.isEmpty() && data.exists()) {
+            for (const QString &e : data.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                const QString dir = data.filePath(e);
+                if (!QFileInfo(QDir(dir).filePath(exe)).isFile()) continue;
+                const QString v = toolVersion(dir);
+                if (best.isEmpty() || compareVersions(v, bestVer) > 0) { best = QDir(dir).filePath(exe); bestVer = v; }
+            }
+        }
+    }
+    const QString bundledDir = QCoreApplication::applicationDirPath() + QStringLiteral("/tools/yt-dlp");
+    const QString bundled = QDir(bundledDir).filePath(exe);
+    if (QFileInfo(bundled).isFile() && (best.isEmpty() || compareVersions(toolVersion(bundledDir), bestVer) > 0)) best = bundled;
+#ifndef Q_OS_WIN
+    if (best.isEmpty()) best = QStandardPaths::findExecutable(QStringLiteral("yt-dlp"));
+#endif
+    return best;
 }
 
 void WatchPartyController::offerTunnel(const QUrl &video, const QUrl &audio, const QByteArray &ua, const QByteArray &referrer,
