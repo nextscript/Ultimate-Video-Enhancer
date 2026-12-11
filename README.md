@@ -8,6 +8,8 @@ Install each ZIP via *Settings → Plugins → Install plugin…* and restart th
 | **GLSL Manager** | 1.0.1 | GPU effect | Runs the GLSL "Custom Filter Codes" from the *Ultimate Video Enhancer* userscript as mpv shaders. Create, edit, test, reorder, import/export filters; auto-generated sliders for uniforms; also runs mpv hook shaders like Anime4K. Toggle all: `Ctrl+Alt+Shift+G`. |
 | **LumaScale** | 1.0.1 | GPU effect | AMD FidelityFX Super Resolution (EASU upscale + RCAS sharpen) applied to the luma plane, with all parameters in its own sidebar tab. |
 | **UVEScaly** | 1.0.0 | GPU effect | Port of the WebScaly picture enhancer: denoise + deband, then Spatial Detail, Anime4K (animation) or FSRCNNX (live action) when enlarging, followed by contrast-adaptive sharpening, vibrance, contrast and brightness. Presets (Anime, Live action, Low-res rescue, Battery friendly), comparison split, adaptive load reduction. `Ctrl+Alt+E` / `Ctrl+Alt+V` / `Ctrl+Alt+N`. |
+| **UVESwinIR** | 1.1.1 | GPU effect | SwinIR (Swin Transformer image restoration) in two modes: **real time** in the video (`Ctrl+Alt+R`) – a small network trained to imitate SwinIR runs as a GPU shader (1080p→4K in 3–9 ms) – and **still picture** with the full SwinIR (`Ctrl+Alt+I`): the current video frame or a picture file enlarged ×2/×4 while noise, compression artefacts and blur are removed (ONNX Runtime + DirectML, before/after window, save, copy). |
+| **UVEFlashVSR** | 1.0.2 | AI tool | FlashVSR v1.1 (diffusion video super-resolution, temporally consistent) in **offline mode**: a local video is enhanced at 1×, 2× or 4× (large pictures automatically in tiles for low VRAM, "same as source" supersampling, detail strength, no ghosting at scene cuts) in the background on the NVIDIA GPU and then played with the original audio, subtitles and chapters. Runtime (~2.9 GB) and model (~6.4 GB) are installed with a button in the settings (SHA-256 checked, resumable). `Ctrl+Alt+F` / `Ctrl+Alt+O`. |
 | **UVEBM3D** | 1.0.0 | GPU effect | Real-time BM3D denoising on the GPU: similar 8×8 blocks are grouped and filtered together in the 3D transform domain (hard threshold + Wiener step), separately for luma and colour. Three quality levels (Fast handles 1080p60 on a mid-range GPU). Needs OpenGL 4.3. `Ctrl+Alt+B`. |
 | **Twitch Chat** | 2.2.8 | Utility | Native Twitch chat in the sidebar (IRC over WebSocket): see everything without login, sign in only to write. Twitch/BTTV/FFZ/7TV emotes (incl. animated & zero-width), emote picker, spell & grammar check (DE/EN), mentions, AutoMod, moderation. Auto-detects the channel (also when a stream proxy only hands the player a tcp:// or playlist address). *Live on Twitch* window (📺): followed, popular, categories, search – click plays the channel and the chat follows. `Ctrl+Alt+T`. [Details](#twitch-chat) |
 | **Kick Chat** | 1.3.2 | Utility | Same idea for kick.com: read without login, write with Kick OAuth. Kick + 7TV emotes, badges, replies, sub/gift events, pinned messages, viewer count, moderation, spell check. Auto-detects the channel. `Ctrl+Alt+K`. |
@@ -17,7 +19,7 @@ Install each ZIP via *Settings → Plugins → Install plugin…* and restart th
 | **YouTube** | 1.0.1 | Utility | Browse YouTube inside the player – no sign-in needed: search, trending / *For you*, channels, playlists, plus subscriptions, history, watch later and favourites kept by the plugin. Optional: connect your Google account in your default browser. Hover frames on every thumbnail (8 colours, rainbow, glow, zoom), resizable window. `Ctrl+Alt+Y`. [Details](#youtube) |
 | **UVESponsorSkip** | 1.0.2 | Utility | Skips sponsors, intros, outros and more in YouTube videos using the SponsorBlock database – automatically or by key, with *Undo skip*. `Ctrl+Alt+S` / `Ctrl+Alt+Z`. [Details](#uvesponsorskip) |
 | **UVEPreview** | 1.0.1 | Utility | Picture preview above the timeline: hovering over or dragging the progress bar shows a small picture of that position with a time stamp (local video files). [Details](#uvepreview) |
-| **UVEWatchParty** | 1.0.5 | Utility | Watch together in sync with friends – no server, no account, no port forwarding. Rooms with a 6-character ID and optional password, chat, common start, automatic sync. Local files, links (YouTube, Twitch …) and plugin-resolved streams; the host can relay everything so guests need no site plugin. [Details](#uvewatchparty) |
+| **UVEWatchParty** | 1.0.7 | Utility | Watch together in sync with friends – no server, no account, no port forwarding. Rooms with a 6-character ID and optional password, chat, common start, automatic sync. Local files, links (YouTube, Twitch …) and plugin-resolved streams; the host can relay everything so guests need no site plugin. [Details](#uvewatchparty) |
 | **UVEinetRadio** | 1.0.3 | Utility | Internet radio from the free Radio Browser catalogue – no account, no API key: search by name, country, language and genre, favourites (also offline), recently played, *Now playing* with artist/title when the station sends them, your own stream addresses and a rotating 3D globe with every station on the map. Plays in the player itself (volume, audio output, playlist). [Details](#uveinetradio) |
 
 ## Twitch Chat
@@ -184,6 +186,9 @@ an account or a port forwarding.
   - *Host as the source:* if a guest's player cannot open a link (e.g. because a site plugin is missing), the host relays it
     automatically. The switch *Stream everything myself as the source (YouTube & co. too)* does this for every medium – the
     guests get exactly the host's video and sound and need no site plugin. Seeking works; HLS/DASH playlists are relayed too.
+  - *YouTube & co. relayed by the host:* the host uses the player's own yt-dlp (the auto-updated copy, same quality setting
+    and proxy) and gives it exactly what the player plays – so links resolved by another plugin work too, e.g. a Spotify
+    track that UVESpotify plays from YouTube. If the chosen quality doesn't exist for a video, the player's default is used.
 - **Chat** in the room for everybody, with the last 40 messages for newcomers and join/leave notes; messages from others also
   appear briefly on the video.
 - **How it works:** room messages travel end-to-end encrypted (AES-256-GCM, key from room ID + password) over several public
@@ -193,7 +198,9 @@ an account or a port forwarding.
 - **Limits:** a direct connection is not possible in every network (e.g. some mobile carriers); without TURN the panel then
   says so – links still work, because every guest loads them from the source. Relaying needs the host's upload (about the
   video bitrate per viewer).
-- Windows x64 and Linux x86-64 in one package (macOS ARM64 added by the plugin build).
+- **Troubleshooting:** problems are written to the player log (`%APPDATA%\nextscript\UVE Player\logs\uve-player.log`, lines
+  starting with `watch party:`), including the exact yt-dlp call and its error message.
+- Windows x64 package; Linux x86-64 and macOS ARM64 are added by the plugin build.
 
 ## UVEinetRadio
 
