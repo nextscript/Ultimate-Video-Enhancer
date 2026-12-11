@@ -45,10 +45,12 @@ private:
         QString pk, nick, mode;
         qint64 joinedAt = 0, lastSeen = 0;
         bool ready = false, buffering = false;
+        bool control = false;     // granted by the host: may play/pause/seek and change the medium
     };
     RoomHost() = default;
     Member *byPk(const QString &pk);
     bool connected(const Member &m) const { return m_now() - m.lastSeen < kOfflineMs; }
+    bool canControl(const Member &m) const { return m.id == m_hostId || m_allControl || m.control; }
     void setState(bool paused, double position, const QString &reason, int by, QList<Out> &out, bool broadcast = true);
     void setMedia(const QString &title, double duration, int by, QList<Out> &out, const QString &url = {});
     void chat(const QString &text, int from, bool system, QList<Out> &out);
@@ -71,6 +73,8 @@ private:
     QString m_title;
     bool m_live = false;          // live stream: only start/pause are synchronised
     QString m_url;                // web link of the medium (streams, YouTube …); never a local path
+    int m_mediaBy = 0;            // member who set the medium (its player is the source / opened it first)
+    bool m_allControl = false;    // host setting: every member may control
     QJsonArray m_chat;
     double m_duration = 0;
     qint64 m_seq = 1;

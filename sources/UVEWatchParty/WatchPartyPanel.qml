@@ -87,7 +87,11 @@ Item {
             }
             RowLayout {
                 Layout.fillWidth: true
-                Label { Layout.fillWidth: true; text: (c ? c.roomId : "") + (c && c.roomPrivate ? "  🔒" : ""); color: root.fg; font.family: "monospace" }
+                Label {
+                    Layout.fillWidth: true; text: (c ? c.roomId : "") + (c && c.roomPrivate ? "  🔒" : ""); color: root.fg
+                    font.family: "monospace"; font.bold: true
+                    font.pointSize: Qt.application.font.pointSize > 0 ? Qt.application.font.pointSize * 1.35 : 13
+                }
                 Button { text: root.t("Raum-ID kopieren", "Copy room ID"); onClicked: c.copyRoomId() }
             }
             Label {
@@ -108,6 +112,14 @@ Item {
                               + (!modelData.connected ? root.t("getrennt", "disconnected") : modelData.buffering ? root.t("puffert", "buffering")
                                  : modelData.ready ? root.t("bereit", "ready") : root.t("nicht bereit", "not ready"))
                               + (modelData.mode === "stream" ? root.t(" · Raumstream", " · room stream") : "")
+                              + (!modelData.host && modelData.canControl ? root.t(" · steuert mit", " · may control") : "")
+                    }
+                    // host: let this member control playback and the medium too
+                    CheckBox {
+                        visible: !!c && c.isHost && !modelData.me && !c.allControl
+                        checked: !!modelData.control
+                        text: root.t("Steuern", "Control")
+                        onToggled: c.setControl(modelData.id, checked)
                     }
                     Button { visible: c.isHost && !modelData.me && modelData.connected; text: root.t("Host übergeben", "Make host"); onClicked: c.transferHost(modelData.id) }
                 }
@@ -117,10 +129,26 @@ Item {
                 text: c && c.mediaGen > 0 ? root.t("Medium: ", "Medium: ") + c.mediaTitle
                                             + (c.mediaLive ? root.t(" (live)", " (live)") : c.mediaDuration > 0 ? " (" + c.formatTime(c.mediaDuration) + ")" : "")
                                             + (c.mediaUrl !== "" ? root.t(" · Link", " · link") : "")
-                                          : root.t("Noch kein Medium – der Host öffnet eine Datei.", "No medium yet – the host opens a file.")
+                                          : (c && c.canControl ? root.t("Noch kein Medium – öffne eine Datei oder einen Link.", "No medium yet – open a file or a link.")
+                                                               : root.t("Noch kein Medium – der Host öffnet eine Datei.", "No medium yet – the host opens a file."))
             }
             Label { visible: !!c && c.mediaWarning !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#e9a33b"; text: c ? c.mediaWarning : "" }
             Button { visible: !!c && !c.isHost && c.mediaGen > 0 && c.localFileLoaded && c.localMode !== "stream" && !c.localReady; text: root.t("Bereit", "Ready"); onClicked: c.markReady() }
+
+            // host: hand out control (play/pause/seek and opening a new medium, synchronised for everybody)
+            Switch {
+                visible: !!c && c.isHost
+                Layout.fillWidth: true
+                checked: !!c && c.allControl
+                text: root.t("Alle dürfen steuern (Play/Pause/Spulen, neues Medium)", "Everybody may control (play/pause/seek, new medium)")
+                onToggled: c.setAllControl(checked)
+            }
+            Label {
+                visible: !!c && !c.isHost && c.canControl
+                Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#6c6"
+                text: root.t("Du darfst mitsteuern: Play, Pause und Spulen gelten für alle. Öffnest du eine Datei oder einen Link, wird es das neue Medium des Raums.",
+                             "You may control the room: play, pause and seeking apply to everybody. Opening a file or a link makes it the room's new medium.")
+            }
 
             // host: relay every medium itself (YouTube & co. too) – the others need no site plugin
             Switch {

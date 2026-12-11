@@ -62,6 +62,8 @@ class WatchPartyController : public QObject
     Q_PROPERTY(QString mediaUrl READ mediaUrl NOTIFY changed)          // web link of the room medium (or empty)
     Q_PROPERTY(bool mediaLive READ live NOTIFY changed)
     Q_PROPERTY(bool streamAll READ streamAll NOTIFY settingsChanged)   // host: relay every medium itself (YouTube & co. too)
+    Q_PROPERTY(bool canControl READ canControl NOTIFY changed)         // I may play/pause/seek and change the medium
+    Q_PROPERTY(bool allControl READ allControl NOTIFY changed)         // host setting: everybody may control
 public:
     static constexpr const char *kPluginId = "org.uveplayer.uvewatchparty";
 
@@ -102,6 +104,8 @@ public:
     QVariantMap settings() const { return m_settings; }
     QVariantList chat() const { return m_chat; }
     QString mediaUrl() const { return m_mediaUrl; }
+    bool canControl() const { return m_inRoom && (isHost() || m_canControl); }
+    bool allControl() const { return m_allControl; }
 
     Q_INVOKABLE void createRoom(const QString &name, const QString &nick, bool isPrivate, const QString &password);
     Q_INVOKABLE void joinRoom(const QString &roomId, const QString &nick, const QString &password);
@@ -117,6 +121,8 @@ public:
     Q_INVOKABLE void confirmShare();
     Q_INVOKABLE void watchStream();
     Q_INVOKABLE void transferHost(int memberId);
+    Q_INVOKABLE void setControl(int memberId, bool allowed);   // host: let one member control
+    Q_INVOKABLE void setAllControl(bool allowed);              // host: let everybody control
     Q_INVOKABLE void saveSettings(const QVariantMap &values);
     Q_INVOKABLE void openSettings();
     Q_INVOKABLE void sendChat(const QString &text);
@@ -165,6 +171,9 @@ private:
     void tick();
     void hostTick(const QVariantMap &st, qint64 now);
     void guestTick(const QVariantMap &st, qint64 now);
+    bool announceTick(const QVariantMap &st, qint64 now);   // new own medium → room medium (host / controllers)
+    bool holdTick(double pos, qint64 now);                  // common start of an own new medium
+    QString nickOf(int memberId) const;
     void syncToRoom(bool force);
     void playerPause(bool paused, double pos);
     void playerSeek(double pos, bool paused);
@@ -238,6 +247,8 @@ private:
     QString m_mediaUrl;
     bool m_mediaLive = false;
     QVariantList m_chat;
+    bool m_canControl = false;      // granted by the host
+    bool m_allControl = false;
     sync::RoomState m_state;
     QJsonObject m_share;
 

@@ -4,7 +4,7 @@
 # package needs no extra libraries. Sources are fetched by FetchContent; local clones can be used with
 #   -DFETCHCONTENT_SOURCE_DIR_LIBDATACHANNEL=<dir> -DFETCHCONTENT_SOURCE_DIR_MBEDTLS=<dir>
 cmake_minimum_required(VERSION 3.25)
-project(UVEWatchParty VERSION 1.0.7 LANGUAGES C CXX)
+project(UVEWatchParty VERSION 1.0.8 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

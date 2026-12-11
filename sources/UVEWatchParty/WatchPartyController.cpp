@@ -294,7 +294,7 @@ void WatchPartyController::onChannel(const QString &pk, const QByteArray &conten
     if (m_key.isEmpty()) return;
     if (m_authority) {
         // We are the authority: guest requests go into the room logic
-        static const QSet<QString> fromGuests{"hello", "ping", "leave", "ready", "share", "close", "media", "action", "position", "host", "chat"};
+        static const QSet<QString> fromGuests{"hello", "ping", "leave", "ready", "share", "close", "media", "action", "position", "host", "chat", "perm"};
         const QString type = m.value("type").toString();
         if (fromGuests.contains(type)) { dispatch(m_authority->handle(pk, m)); return; }
         if (type == QLatin1String("snapshot")) {
@@ -516,6 +516,7 @@ void WatchPartyController::endSession(const QString &message, bool error)
     m_members.clear(); m_rawMembers = {};
     m_mediaGen = 0; m_mediaTitle.clear(); m_mediaDuration = 0; m_mediaUrl.clear(); m_mediaLive = false;
     m_hold = false;
+    m_canControl = false; m_allControl = false;
     m_ownUrl.clear(); m_linkPath.clear();
     m_linkWatch.stop();
     m_pendingTunnel = {};
@@ -637,6 +638,22 @@ void WatchPartyController::transferHost(int memberId)
     if (isHost() && memberId != m_myId) send(QJsonObject{{"type", "host"}, {"memberId", memberId}});
 }
 
+void WatchPartyController::setControl(int memberId, bool allowed)
+{
+    if (isHost() && memberId != m_myId) send(QJsonObject{{"type", "perm"}, {"memberId", memberId}, {"control", allowed}});
+}
+
+void WatchPartyController::setAllControl(bool allowed)
+{
+    if (isHost()) send(QJsonObject{{"type", "perm"}, {"all", allowed}});
+}
+
+QString WatchPartyController::nickOf(int memberId) const
+{
+    for (const auto &v : m_rawMembers) if (v.toObject().value("id").toInt() == memberId) return v.toObject().value("nick").toString();
+    return {};
+}
+
 void WatchPartyController::sendReady()
 {
     if (!m_inRoom) return;
@@ -691,6 +708,7 @@ void WatchPartyController::applySnapshot(const QJsonObject &s)
     m_roomId = room.value("id").toString();
     m_roomName = room.value("name").toString();
     m_roomPrivate = room.value("private").toBool();
+    m_allControl = room.value("allControl").toBool();
     const int oldHost = m_hostId;
     m_hostId = s.value("hostId").toInt();
     m_hostPk = s.value("hostPk").toString();
@@ -717,10 +735,21 @@ void WatchPartyController::applySnapshot(const QJsonObject &s)
     }
     if (oldHost && oldHost != m_hostId && m_hostId == m_myId && m_host)
         m_host->showOsd(text(QStringLiteral("Watch Party: Du bist jetzt Host"), QStringLiteral("Watch Party: you are the host now")), 2500);
+    // Control granted by the host: my own play/pause/seek and media go to the whole room
+    bool control = false;
+    for (const auto &v : std::as_const(m_rawMembers))
+        if (v.toObject().value("id").toInt() == m_myId) control = v.toObject().value("canControl").toBool();
+    if (control != m_canControl) {
+        m_canControl = control;
+        if (m_host && m_hostId != m_myId)
+            m_host->showOsd(control ? text(QStringLiteral("Watch Party: Du darfst jetzt mitsteuern"), QStringLiteral("Watch Party: you may control the room now"))
+                                    : text(QStringLiteral("Watch Party: Nur noch der Host steuert"), QStringLiteral("Watch Party: only the host controls now")), 2500);
+    }
 
     const QJsonObject media = s.value("media").toObject();
     const qint64 gen = qint64(media.value("gen").toDouble());
     const QJsonObject st = s.value("state").toObject();
+    const int mediaBy = media.value("by").toInt();
     const bool newGen = gen != m_mediaGen;
     if (newGen) {
         m_mediaGen = gen;
@@ -728,8 +757,8 @@ void WatchPartyController::applySnapshot(const QJsonObject &s)
         m_outOfSync = false;
         m_drift.reset();
         setSpeed(1.0);
-        if (isHost() && m_awaitGen >= 0 && gen > m_awaitGen) {
-            // Our announced medium is now the room medium: the host is ready with its own file
+        if (m_awaitGen >= 0 && gen > m_awaitGen && (mediaBy == m_myId || (isHost() && mediaBy == 0))) {
+            // Our announced medium is now the room medium (host or member allowed to control): ready with our own file
             m_awaitGen = -1;
             m_mode = QStringLiteral("own");
             m_localReady = true;
@@ -737,7 +766,8 @@ void WatchPartyController::applySnapshot(const QJsonObject &s)
             // without an own copy; a link is opened by the guests themselves (or relayed when "stream everything" is on)
             QTimer::singleShot(300, this, [this] {
                 const bool file = isLocalFile(playerState().value("path").toString());
-                if (file || streamAll()) startHostShare(true);
+                if (isHost()) { if (file || streamAll()) startHostShare(true); }
+                else if (file) shareCurrentFile();            // controller's file: confirmed by the room logic itself
             });
         } else {
             // New medium: the previous stream, link or file no longer counts (auto stream applies again; an own copy is
@@ -753,14 +783,16 @@ void WatchPartyController::applySnapshot(const QJsonObject &s)
     if (url != m_mediaUrl || newGen) {
         m_mediaUrl = url;
         // Room medium is a web link (YouTube, Twitch, stream …): every guest opens the same link by itself
-        if (!url.isEmpty() && !isHost() && m_awaitGen < 0) {
+        // (also the host when a member allowed to control set it; never the one who set it)
+        if (!url.isEmpty() && mediaBy != m_myId && !(isHost() && mediaBy == 0) && m_awaitGen < 0) {
             m_mode = QStringLiteral("link");
             m_linkPath.clear();
             m_localReady = false;
             m_outOfSync = false;
             m_host->call(QString::fromLatin1(kPluginId), QStringLiteral("player.load"), {{"url", url}});
             m_linkWatch.start(25000);
-            setStatus(text(QStringLiteral("Der Host spielt einen Link – er wird bei dir geöffnet …"), QStringLiteral("The host plays a link – opening it here …")));
+            const QString who = mediaBy == m_hostId || nickOf(mediaBy).isEmpty() ? text(QStringLiteral("Der Host"), QStringLiteral("The host")) : nickOf(mediaBy);
+            setStatus(text(QStringLiteral("%1 spielt einen Link – er wird bei dir geöffnet …"), QStringLiteral("%1 plays a link – opening it here …")).arg(who));
         }
     }
     if (qint64(st.value("seq").toDouble()) >= m_state.seq || qint64(st.value("gen").toDouble()) != m_state.gen) {
@@ -771,7 +803,7 @@ void WatchPartyController::applySnapshot(const QJsonObject &s)
         m_state.ref = qint64(st.value("ref").toDouble());
     }
     m_share = s.value("share").toObject();
-    if (isHost() && m_localReady && m_mode == QLatin1String("own") && m_awaitGen < 0 && st.value("reason").toString() == QLatin1String("media")
+    if (canControl() && m_localReady && m_mode == QLatin1String("own") && m_awaitGen < 0 && st.value("reason").toString() == QLatin1String("media")
         && qint64(st.value("by").toDouble()) == m_myId && m_pushedGen != m_mediaGen) {
         // Push the host's real playback state into the fresh generation (once – the room logic answers synchronously)
         m_pushedGen = m_mediaGen;
@@ -814,8 +846,9 @@ void WatchPartyController::applyState(const QJsonObject &st, bool force)
     m_state.ref = qint64(st.value("ref").toDouble());
     const QString reason = st.value("reason").toString();
     if (m_swarm && !m_swarm->isSeed()) m_swarm->hintPosition(sync::targetPosition(m_state, serverNow(), m_mediaDuration), m_mediaDuration);
-    if (isHost() && qint64(st.value("by").toDouble()) == m_myId) return;   // our own action
-    if (isHost()) return;
+    if (qint64(st.value("by").toDouble()) == m_myId) { emit changed(); return; }   // our own action: we are there already
+    // Somebody else (host or a member allowed to control) changed the room: everybody follows, the host too
+    if (m_hold && !m_state.paused) m_hold = false;
     const bool jump = reason == QLatin1String("seek") || reason == QLatin1String("rebase") || reason == QLatin1String("media");
     syncToRoom(force || jump);
     emit changed();
@@ -858,7 +891,7 @@ void WatchPartyController::setSpeed(double speed)
 
 void WatchPartyController::syncToRoom(bool force)
 {
-    if (isHost() || !m_localReady || m_outOfSync) return;
+    if (!m_localReady || m_outOfSync) return;
     if (m_bestRtt < 0) { m_resyncPending = true; return; }     // server clock not known yet
     const QVariantMap st = playerState();
     if (!matched(st.value("path").toString())) return;
@@ -889,7 +922,60 @@ void WatchPartyController::tick()
             emit changed();
         }
     }
+    // Announced medium not taken (e.g. control taken away meanwhile): stop waiting for it
+    if (m_awaitGen >= 0 && !isHost() && now - m_announceAt > 10000) { m_awaitGen = -1; emit changed(); }
     if (isHost()) hostTick(st, now); else guestTick(st, now);
+}
+
+// A new own medium of the host or of a member allowed to control becomes the room medium once its duration is known
+bool WatchPartyController::announceTick(const QVariantMap &st, qint64 now)
+{
+    const QString path = st.value("path").toString();
+    const double duration = st.value("duration").toDouble();
+    if (!m_announcePending || path != m_ownPath || !(duration > 0 || (!m_ownUrl.isEmpty() && now - m_announceAt > 3000))) return false;
+    m_announcePending = false;
+    if (!canControl()) return false;                 // control was taken away meanwhile
+    QString title = st.value("title").toString();
+    const QString fileName = m_ownUrl.isEmpty() ? QFileInfo(localPath(path)).fileName() : QString();
+    // A member who opens its own copy of the room file (same name, same length) joins with it instead of changing it
+    if (!isHost() && m_mediaGen > 0 && m_mediaUrl.isEmpty() && m_ownUrl.isEmpty() && duration > 0
+        && !sync::durationMismatch(duration, m_mediaDuration) && (title == m_mediaTitle || fileName == m_mediaTitle)) {
+        markReady();
+        return true;
+    }
+    m_awaitGen = m_mediaGen;
+    m_announceAt = now;
+    if (title.isEmpty()) title = m_ownUrl.isEmpty() ? fileName : m_ownUrl;
+    QJsonObject media{{"type", "media"}, {"title", title.left(200)}, {"duration", duration}};
+    if (!m_ownUrl.isEmpty()) {
+        media["url"] = m_ownUrl;
+        // Live: no fixed duration, not seekable, or a channel page of a live platform (Twitch, Kick)
+        const bool seekable = m_host->call(QString::fromLatin1(kPluginId), QStringLiteral("mpv.get"), {{"name", QStringLiteral("seekable")}}).toBool();
+        media["live"] = duration <= 0 || !seekable || isLiveChannelUrl(m_ownUrl);
+    }
+    send(media);
+    return true;
+}
+
+// Common start: whoever set the new medium waits at the beginning until the others have loaded it
+bool WatchPartyController::holdTick(double pos, qint64 now)
+{
+    if (!m_hold) return false;
+    // Longer while the file is still being prepared for the room
+    if (m_builder->running() || m_sharing) m_holdDeadline = qMax(m_holdDeadline, now + 20000);
+    const int others = othersConnected(), ready = othersReady();
+    if ((others > 0 && ready >= others) || others == 0 || now > m_holdDeadline) {
+        m_hold = false;
+        playerPause(false, pos);
+        send(QJsonObject{{"type", "action"}, {"gen", double(m_mediaGen)}, {"op", "play"}, {"position", pos}, {"paused", false}});
+        m_lastHeartbeat = now;
+        setStatus(text(QStringLiteral("Alle bereit – los geht's."), QStringLiteral("Everybody ready – here we go.")));
+        if (m_host) m_host->showOsd(text(QStringLiteral("Watch Party: Start für alle"), QStringLiteral("Watch Party: starting for everybody")), 1500);
+        return true;
+    }
+    const QString t = text(QStringLiteral("Warte, bis alle bereit sind (%1/%2) …"), QStringLiteral("Waiting until everybody is ready (%1/%2) …")).arg(ready).arg(others);
+    if (m_status != t) setStatus(t);
+    return false;
 }
 
 void WatchPartyController::hostTick(const QVariantMap &st, qint64 now)
@@ -898,44 +984,23 @@ void WatchPartyController::hostTick(const QVariantMap &st, qint64 now)
     const double pos = st.value("position").toDouble();
     const bool paused = st.value("paused").toBool();
     const double duration = st.value("duration").toDouble();
-    if (m_announcePending && path == m_ownPath && (duration > 0 || (!m_ownUrl.isEmpty() && now - m_announceAt > 3000))) {
-        m_announcePending = false;
-        m_awaitGen = m_mediaGen;
-        QString title = st.value("title").toString();
-        if (title.isEmpty()) title = m_ownUrl.isEmpty() ? QFileInfo(localPath(path)).fileName() : m_ownUrl;
-        QJsonObject media{{"type", "media"}, {"title", title.left(200)}, {"duration", duration}};
-        if (!m_ownUrl.isEmpty()) {
-            media["url"] = m_ownUrl;
-            // Live: no fixed duration, not seekable, or a channel page of a live platform (Twitch, Kick)
-            const bool seekable = m_host->call(QString::fromLatin1(kPluginId), QStringLiteral("mpv.get"), {{"name", QStringLiteral("seekable")}}).toBool();
-            media["live"] = duration <= 0 || !seekable || isLiveChannelUrl(m_ownUrl);
-        }
-        send(media);
-        return;
-    }
+    if (announceTick(st, now)) return;
     if (!matched(path) || m_mediaGen == 0 || m_awaitGen >= 0) { m_obs.reset(pos, paused, now); return; }
     if (!m_localReady) {
-        // Host watching the room stream: ready once playback runs
-        if (m_mode == QLatin1String("stream") && duration > 0 && !m_buffering) { m_localReady = true; sendReady(); emit changed(); }
+        // Host watching the room stream or a link another member set: ready once playback runs
+        const bool started = (m_mode == QLatin1String("stream") && duration > 0)
+                          || (m_mode == QLatin1String("link") && (duration > 0 || !paused));
+        if (started && !m_buffering) {
+            m_localReady = true;
+            sendReady();
+            syncToRoom(true);                                   // to the room position the other member set
+            if (m_mode == QLatin1String("link") && streamAll() && m_share.isEmpty()) startHostShare(true);
+            emit changed();
+        }
         m_obs.reset(pos, paused, now);
         return;
     }
-    if (m_hold) {
-        // Longer while the file is still being prepared for the room
-        if (m_builder->running() || m_sharing) m_holdDeadline = qMax(m_holdDeadline, now + 20000);
-        const int others = othersConnected(), ready = othersReady();
-        if ((others > 0 && ready >= others) || others == 0 || now > m_holdDeadline) {
-            m_hold = false;
-            playerPause(false, pos);
-            send(QJsonObject{{"type", "action"}, {"gen", double(m_mediaGen)}, {"op", "play"}, {"position", pos}, {"paused", false}});
-            m_lastHeartbeat = now;
-            setStatus(text(QStringLiteral("Alle bereit – los geht's."), QStringLiteral("Everybody ready – here we go.")));
-            if (m_host) m_host->showOsd(text(QStringLiteral("Watch Party: Start für alle"), QStringLiteral("Watch Party: starting for everybody")), 1500);
-            return;
-        }
-        const QString t = text(QStringLiteral("Warte, bis alle bereit sind (%1/%2) …"), QStringLiteral("Waiting until everybody is ready (%1/%2) …")).arg(ready).arg(others);
-        if (m_status != t) setStatus(t);
-    }
+    if (holdTick(pos, now)) return;
     const double speed = m_host->call(QString::fromLatin1(kPluginId), QStringLiteral("mpv.get"), {{"name", QStringLiteral("speed")}}).toDouble();
     const auto ch = m_obs.update(pos, paused, speed, now);
     if (m_hold && ch.played) m_hold = false;          // the host pressed play himself: start right away
@@ -959,6 +1024,7 @@ void WatchPartyController::guestTick(const QVariantMap &st, qint64 now)
     const double pos = st.value("position").toDouble();
     const bool paused = st.value("paused").toBool();
     const double duration = st.value("duration").toDouble();
+    if (announceTick(st, now)) return;
     if (!matched(path)) { m_obs.reset(pos, paused, now); return; }
     if ((m_mode == QLatin1String("stream") || m_mode == QLatin1String("link")) && !m_localReady) {
         // Ready only after a successful media start
@@ -972,18 +1038,28 @@ void WatchPartyController::guestTick(const QVariantMap &st, qint64 now)
         }
         return;
     }
-    if (!m_localReady) { m_obs.reset(pos, paused, now); return; }
+    if (!m_localReady || m_awaitGen >= 0) { m_obs.reset(pos, paused, now); return; }
+    if (canControl() && holdTick(pos, now)) return;
     const double speed = m_host->call(QString::fromLatin1(kPluginId), QStringLiteral("mpv.get"), {{"name", QStringLiteral("speed")}}).toDouble();
     const auto ch = m_obs.update(pos, paused, speed, now);
     if (ch.seeked || ch.played || ch.paused) {
-        // Local change by the guest: always brought back to the room automatically (no button)
         m_drift.reset();
         setSpeed(1.0);
+        if (canControl()) {
+            // Allowed by the host: the own play/pause/seek goes to the whole room
+            if (ch.played) m_hold = false;
+            const char *op = ch.seeked && !live() ? "seek" : ch.played ? "play" : ch.paused ? "pause" : nullptr;
+            if (op) send(QJsonObject{{"type", "action"}, {"gen", double(m_mediaGen)}, {"op", QString::fromLatin1(op)}, {"position", pos}, {"paused", paused}});
+            m_resyncPending = false;
+            return;
+        }
+        // Local change by the guest: always brought back to the room automatically (no button)
         if (!m_resyncPending && m_host) m_host->showOsd(text(QStringLiteral("Watch Party: Der Host steuert – zurück zum Raum"), QStringLiteral("Watch Party: the host is in control – back to the room")), 1500);
         m_resyncPending = true;
         m_resyncAt = now + 700;
         return;
     }
+    if (m_hold) return;                                  // we hold the room at the start ourselves
     if (m_bestRtt < 0) return;
     if (m_resyncPending && now < m_resyncAt) return;
     if (m_resyncPending) { m_resyncPending = false; syncToRoom(true); return; }
@@ -1022,10 +1098,12 @@ void WatchPartyController::onEvent(const QString &name, const QVariantMap &data)
             playerPause(m_state.paused, 0);          // wait for the room position before running
             return;
         }
-        if (!isHost() && !m_mediaUrl.isEmpty() && (source == m_mediaUrl || path == m_mediaUrl)) {
-            // The room link is playing here (the player may have resolved it to another address)
+        if (!m_mediaUrl.isEmpty() && (source == m_mediaUrl || path == m_mediaUrl) && (!isHost() || m_mode == QLatin1String("link"))) {
+            // The room link is playing here (the player may have resolved it to another address); the host too when
+            // another member set it
             m_mode = QStringLiteral("link");
             m_linkPath = path;
+            if (isHost()) m_ownUrl = m_mediaUrl;      // the host relays it if somebody cannot open it
             m_linkWatch.stop();
             if (!live()) playerPause(m_state.paused, 0);
             emit changed();
@@ -1039,7 +1117,7 @@ void WatchPartyController::onEvent(const QString &name, const QVariantMap &data)
         m_mode = QStringLiteral("own");
         m_localReady = false;
         m_outOfSync = false;
-        if (isHost()) {
+        if (canControl()) {
             m_announcePending = true;                // sent as new room medium once the duration is known
         } else {
             if (m_mediaGen > 0) playerPause(true, 0); // guest waits for "Ready"

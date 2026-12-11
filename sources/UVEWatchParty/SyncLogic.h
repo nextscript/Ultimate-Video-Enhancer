@@ -131,7 +131,9 @@ public:
         if (inWindow) {
             ownPause = paused == m_expPaused;
             const double expNow = m_expPos + (m_expPaused ? 0.0 : double(nowMs - m_expAt) / 1000.0);
-            ownSeek = !m_expSeek || std::abs(pos - expNow) < 2.0;
+            // Our own pause/play at a known position does not explain a jump elsewhere (a user seek right after a room
+            // play); a pause at 0 while loading (position not known yet) still absorbs the start jump
+            ownSeek = (!m_expSeek && m_expPos <= 0) || std::abs(pos - expNow) < 2.0;
         }
         if (pauseChanged && !ownPause) { if (paused) c.paused = true; else c.played = true; }
         if (jumped && !ownSeek) c.seeked = true;

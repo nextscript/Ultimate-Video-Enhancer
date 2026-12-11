@@ -34,6 +34,7 @@ RoomHost RoomHost::fromSnapshot(const QJsonObject &s, const QString &myPk, Clock
     h.m_roomId = room.value("id").toString();
     h.m_name = room.value("name").toString();
     h.m_private = room.value("private").toBool();
+    h.m_allControl = room.value("allControl").toBool();
     h.m_epoch = qint64(s.value("epoch").toDouble()) + (failover ? 1 : 0);
     for (const auto &v : s.value("members").toArray()) {
         const QJsonObject o = v.toObject();
@@ -44,6 +45,7 @@ RoomHost RoomHost::fromSnapshot(const QJsonObject &s, const QString &myPk, Clock
         m.mode = o.value("mode").toString();
         m.ready = o.value("ready").toBool();
         m.buffering = o.value("buffering").toBool();
+        m.control = o.value("control").toBool();
         m.joinedAt = qint64(o.value("joinedAt").toDouble());
         m.lastSeen = o.value("connected").toBool() ? t : t - kOfflineMs;
         h.m_members.insert(m.id, m);
@@ -61,6 +63,7 @@ RoomHost RoomHost::fromSnapshot(const QJsonObject &s, const QString &myPk, Clock
     h.m_duration = media.value("duration").toDouble();
     h.m_url = media.value("url").toString();
     h.m_live = media.value("live").toBool();
+    h.m_mediaBy = media.value("by").toInt();
     h.m_chat = s.value("chat").toArray();
     const QJsonObject st = s.value("state").toObject();
     h.m_seq = qint64(st.value("seq").toDouble());
@@ -118,11 +121,12 @@ QJsonObject RoomHost::snapshot() const
     QJsonArray members;
     for (const auto &m : m_members) {
         members.append(QJsonObject{{"id", m.id}, {"pk", m.pk}, {"nick", m.nick}, {"host", m.id == m_hostId}, {"connected", connected(m)},
-                                   {"ready", m.ready}, {"buffering", m.buffering}, {"mode", m.mode}, {"joinedAt", double(m.joinedAt)}});
+                                   {"ready", m.ready}, {"buffering", m.buffering}, {"mode", m.mode}, {"joinedAt", double(m.joinedAt)},
+                                   {"control", m.control}, {"canControl", canControl(m)}});
     }
-    QJsonObject s{{"type", "snapshot"}, {"room", QJsonObject{{"id", m_roomId}, {"name", m_name}, {"private", m_private}}},
+    QJsonObject s{{"type", "snapshot"}, {"room", QJsonObject{{"id", m_roomId}, {"name", m_name}, {"private", m_private}, {"allControl", m_allControl}}},
                   {"epoch", double(m_epoch)}, {"hostId", m_hostId}, {"hostPk", hostPk()}, {"members", members},
-                  {"media", QJsonObject{{"gen", double(m_gen)}, {"title", m_title}, {"duration", m_duration}, {"url", m_url}, {"live", m_live}}},
+                  {"media", QJsonObject{{"gen", double(m_gen)}, {"title", m_title}, {"duration", m_duration}, {"url", m_url}, {"live", m_live}, {"by", m_mediaBy}}},
                   {"state", stateJson()}, {"now", double(m_now())}, {"nextShare", m_nextShare}};
     s["share"] = m_share.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(shareJson());
     if (!m_shareEnded.isEmpty()) s["shareEnded"] = m_shareEnded;
@@ -181,6 +185,7 @@ void RoomHost::setMedia(const QString &title, double duration, int by, QList<Out
 {
     endShare(QStringLiteral("media_changed"), out);
     m_gen++;
+    m_mediaBy = by;
     m_url = shareableUrl(url);
     m_title = title.left(200);
     m_duration = duration;
@@ -253,6 +258,7 @@ QList<RoomHost::Out> RoomHost::handle(const QString &fromPk, const QJsonObject &
     }
     if (!m) { if (type != QLatin1String("leave")) out << Out{fromPk, QJsonObject{{"type", "rejoin"}}}; return out; }
     const bool isHost = m->id == m_hostId;
+    const bool mayControl = canControl(*m);
 
     if (type == QLatin1String("ping")) {
         out << Out{fromPk, QJsonObject{{"type", "pong"}, {"t", in.value("t")}, {"server", double(now)}}};
@@ -278,15 +284,16 @@ QList<RoomHost::Out> RoomHost::handle(const QString &fromPk, const QJsonObject &
                 : in.value("mode").toString() == QLatin1String("link") ? QStringLiteral("link") : QString();
         out << all(snapshot());
     } else if (type == QLatin1String("media")) {
-        if (!isHost) return out;
+        // The host and members the host allowed to control may change the room medium
+        if (!mayControl) return out;
         setMedia(in.value("title").toString(), qMax(0.0, in.value("duration").toDouble()), m->id, out, in.value("url").toString());
         m_live = in.value("live").toBool() && !m_url.isEmpty();
         out << all(snapshot());
     } else if (type == QLatin1String("chat")) {
         chat(in.value("text").toString(), m->id, false, out);
     } else if (type == QLatin1String("action")) {
-        // Rights are checked here: only the host changes the shared state
-        if (!isHost || qint64(in.value("gen").toDouble()) != m_gen) return out;
+        // Rights are checked here: the host and members it allowed to control change the shared state
+        if (!mayControl || qint64(in.value("gen").toDouble()) != m_gen) return out;
         const QString op = in.value("op").toString();
         const double pos = qBound(0.0, in.value("position").toDouble(), 1e6);
         const bool paused = op == QLatin1String("play") ? false : op == QLatin1String("pause") ? true : in.value("paused").toBool(m_paused);
@@ -314,12 +321,12 @@ QList<RoomHost::Out> RoomHost::handle(const QString &fromPk, const QJsonObject &
                        : (manifest.size() != 64 || size < 1 || bs < 16384)) return out;
             if (!m_share.isEmpty()) endShare(QStringLiteral("replaced"), out);
             QJsonObject ns{{"id", QStringLiteral("%1-%2").arg(m_nextShare++).arg(QString::fromLatin1(crypto::randomBytes(6).toHex()))},
-                           {"sourceId", m->id}, {"status", isHost ? "confirmed" : "pending"}, {"kind", tunnel ? "tunnel" : "file"},
+                           {"sourceId", m->id}, {"status", mayControl ? "confirmed" : "pending"}, {"kind", tunnel ? "tunnel" : "file"},
                            {"title", in.value("title").toString().left(200)}, {"duration", in.value("duration").toDouble()}};
             if (tunnel) { ns["entry"] = entry; ns["audio"] = audio.left(8000); ns["force"] = in.value("force").toBool(); ns["live"] = in.value("live").toBool(); }
             else { ns["size"] = size; ns["blockSize"] = bs; ns["manifest"] = manifest; }
             // Room without a medium: the host's share defines it
-            if (isHost && m_gen == 0) setMedia(ns.value("title").toString(), ns.value("duration").toDouble(), m->id, out);
+            if (mayControl && m_gen == 0) setMedia(ns.value("title").toString(), ns.value("duration").toDouble(), m->id, out);
             m_share = ns;
             m_share["gen"] = double(m_gen);
             m_shareEnded = {};
@@ -339,9 +346,21 @@ QList<RoomHost::Out> RoomHost::handle(const QString &fromPk, const QJsonObject &
                 out << all(snapshot());
             }
         }
+    } else if (type == QLatin1String("perm")) {
+        // Only the host hands out (and takes back) control: one member, or everybody at once
+        if (!isHost) return out;
+        if (in.contains(QLatin1String("all"))) {
+            m_allControl = in.value("all").toBool();
+        } else {
+            const int id = in.value("memberId").toInt();
+            if (!m_members.contains(id) || id == m_hostId) return out;
+            m_members[id].control = in.value("control").toBool();
+        }
+        out << all(snapshot());
     } else if (type == QLatin1String("host")) {
         const int to = in.value("memberId").toInt();
         if (!isHost || !m_members.contains(to) || to == m->id || !connected(m_members[to])) return out;
+        m->control = true;                           // the previous host keeps control of the playback
         handOver(to, out);
     }
     return out;

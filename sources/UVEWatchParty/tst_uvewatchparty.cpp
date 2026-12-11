@@ -635,6 +635,59 @@ private slots:
         QCOMPARE(h.handle("strangerpk", QJsonObject{{"type", "ready"}}).first().msg.value("type").toString(), QStringLiteral("rejoin"));
     }
 
+    // The host hands out control: members allowed to control play/pause/seek and change the medium for everybody
+    void controlPermissions()
+    {
+        RoomHost h("ABCD-EFGH-JKMN", "Kino", false, "hostpk", "Ana", clock());
+        h.handle("guestpk", QJsonObject{{"type", "hello"}, {"nick", "Ben"}});
+        h.handle("thirdpk", QJsonObject{{"type", "hello"}, {"nick", "Cem"}});
+        h.handle("hostpk", QJsonObject{{"type", "media"}, {"title", "Film"}, {"duration", 600}});
+        const auto member = [&](int id) {
+            for (const auto &v : h.snapshot().value("members").toArray()) if (v.toObject().value("id").toInt() == id) return v.toObject();
+            return QJsonObject();
+        };
+        QVERIFY(member(1).value("canControl").toBool());                    // the host always
+        QVERIFY(!member(2).value("canControl").toBool());
+        // Only the host grants; a guest cannot grant itself
+        QVERIFY(h.handle("guestpk", QJsonObject{{"type", "perm"}, {"memberId", 2}, {"control", true}}).isEmpty());
+        QVERIFY(h.handle("guestpk", QJsonObject{{"type", "perm"}, {"all", true}}).isEmpty());
+        QVERIFY(h.handle("guestpk", QJsonObject{{"type", "action"}, {"gen", 1}, {"op", "seek"}, {"position", 30}}).isEmpty());
+        h.handle("hostpk", QJsonObject{{"type", "perm"}, {"memberId", 2}, {"control", true}});
+        QVERIFY(member(2).value("canControl").toBool());
+        QVERIFY(!member(3).value("canControl").toBool());
+        // Allowed member: its seek becomes the room state (by = its id)
+        auto out = h.handle("guestpk", QJsonObject{{"type", "action"}, {"gen", 1}, {"op", "seek"}, {"position", 30}, {"paused", false}});
+        QJsonObject st = find(out, "state").value("state").toObject();
+        QCOMPARE(st.value("position").toDouble(), 30.0);
+        QCOMPARE(st.value("by").toInt(), 2);
+        QVERIFY(h.handle("thirdpk", QJsonObject{{"type", "action"}, {"gen", 1}, {"op", "pause"}, {"position", 31}}).isEmpty());
+        // Allowed member changes the medium: new generation, set by it
+        h.handle("guestpk", QJsonObject{{"type", "media"}, {"title", "Clip"}, {"duration", 0}, {"url", "https://www.youtube.com/watch?v=x"}});
+        QJsonObject media = h.snapshot().value("media").toObject();
+        QCOMPARE(media.value("gen").toInt(), 2);
+        QCOMPARE(media.value("by").toInt(), 2);
+        QCOMPARE(media.value("url").toString(), QStringLiteral("https://www.youtube.com/watch?v=x"));
+        // Its file share is confirmed right away (no host confirmation)
+        h.handle("guestpk", QJsonObject{{"type", "share"}, {"op", "offer"}, {"title", "f.mkv"}, {"duration", 600}, {"size", 5e6}, {"blockSize", 1048576}, {"manifest", QString(64, 'a')}});
+        QCOMPARE(h.snapshot().value("share").toObject().value("status").toString(), QStringLiteral("confirmed"));
+        // Everybody at once, and taken back again
+        h.handle("hostpk", QJsonObject{{"type", "perm"}, {"all", true}});
+        QVERIFY(member(3).value("canControl").toBool());
+        QVERIFY(h.snapshot().value("room").toObject().value("allControl").toBool());
+        h.handle("hostpk", QJsonObject{{"type", "perm"}, {"all", false}});
+        h.handle("hostpk", QJsonObject{{"type", "perm"}, {"memberId", 2}, {"control", false}});
+        QVERIFY(!member(2).value("canControl").toBool());
+        QVERIFY(h.handle("guestpk", QJsonObject{{"type", "media"}, {"title", "Y"}, {"duration", 5}}).isEmpty());
+        // Rights survive a failover; after an explicit hand-over the previous host keeps control
+        h.handle("hostpk", QJsonObject{{"type", "perm"}, {"memberId", 3}, {"control", true}});
+        RoomHost f = RoomHost::fromSnapshot(h.snapshot(), "guestpk", clock(), true);
+        QVERIFY(f.handle("thirdpk", QJsonObject{{"type", "action"}, {"gen", 2}, {"op", "pause"}, {"position", 5}}).size() > 0);
+        out = h.handle("hostpk", QJsonObject{{"type", "host"}, {"memberId", 2}});
+        const QJsonObject snap = find(out, "snapshot");
+        for (const auto &v : snap.value("members").toArray())
+            if (v.toObject().value("id").toInt() == 1) QVERIFY(v.toObject().value("canControl").toBool());
+    }
+
     void shareAndHandOver()
     {
         RoomHost h("ABCD-EFGH-JKMN", "Kino", false, "hostpk", "Ana", clock());
@@ -1020,6 +1073,81 @@ private slots:
         QTest::qWait(1000);
         QVERIFY2(hh.position() < 3.0 && std::abs(gh.position() - hh.position()) < 0.5,
                  qPrintable(QString("host %1 guest %2").arg(hh.position()).arg(gh.position())));
+    }
+
+    // Host lets a guest control: its seek/pause/play, a new link and a new local file go to the host too
+    void guestControls()
+    {
+        FakeRelay relay;
+        QVERIFY(relay.start());
+        QTemporaryDir tmp;
+        QByteArray data(1 << 20, 'x');
+        const QString file = tmp.filePath("Film.mkv"), file2 = tmp.filePath("Zweiter.mkv");
+        for (const QString &f : {file, file2}) { QFile o(f); QVERIFY(o.open(QIODevice::WriteOnly)); o.write(data); }
+        const QJsonObject cfg{{"relays", relay.url()}, {"allowInsecureLoopback", true}};
+        FakeHost hh(tmp.filePath("h")), gh(tmp.filePath("g"));
+        hh.settings = cfg; gh.settings = cfg;
+        WatchPartyController host(&hh), guest(&gh);
+        hh.controller = &host; gh.controller = &guest;
+        const auto wait = [](const std::function<bool()> &c, int ms) { QElapsedTimer t; t.start(); while (!c()) { if (t.elapsed() > ms) return false; QTest::qWait(50); } return true; };
+        const auto info = [&] { return QString("host %1%2 (%3) / guest %4%5 (%6)").arg(hh.position()).arg(hh.paused ? " paused" : "").arg(host.status())
+                                    .arg(gh.position()).arg(gh.paused ? " paused" : "").arg(guest.status()); };
+        host.createRoom("Kino", "Ana", false, QString());
+        QVERIFY(wait([&] { return host.inRoom(); }, 5000));
+        guest.joinRoom(host.roomId(), "Ben", QString());
+        QVERIFY(wait([&] { return guest.inRoom(); }, 15000));
+        hh.load(file, 600);
+        QVERIFY(wait([&] { return !gh.lastLoad.isEmpty(); }, 20000));
+        gh.load(gh.lastLoad, 600);
+        QVERIFY2(wait([&] { return !hh.paused && !gh.paused; }, 10000), qPrintable(info()));
+        QVERIFY(!guest.canControl());
+
+        host.setControl(guest.myId(), true);
+        QVERIFY(wait([&] { return guest.canControl(); }, 5000));
+        // Guest seeks: the host follows (and the guest is not pulled back)
+        gh.rebase(); gh.base = 300;
+        QVERIFY2(wait([&] { return std::abs(hh.position() - 300) < 2; }, 8000), qPrintable(info()));
+        QTest::qWait(2000);
+        QVERIFY2(gh.position() > 300 && std::abs(gh.position() - hh.position()) < 0.6, qPrintable(info()));
+        // Guest pauses and plays again
+        gh.setPaused(true);
+        QVERIFY2(wait([&] { return hh.paused; }, 8000), qPrintable(info()));
+        gh.setPaused(false);
+        QVERIFY2(wait([&] { return !hh.paused; }, 8000), qPrintable(info()));
+
+        // Guest opens a link: new room medium, the host's player opens it too, then both start together
+        const QString link = QStringLiteral("https://www.youtube.com/watch?v=jNQXAC9IVRw");
+        gh.load(link, 212);
+        QVERIFY2(wait([&] { return hh.lastLoad == link; }, 10000), qPrintable(info() + " / " + hh.lastLoad));
+        QCOMPARE(host.mediaUrl(), link);
+        QCOMPARE(host.mediaGen(), 2);
+        hh.load(link, 212);
+        QVERIFY2(wait([&] { return !hh.paused && !gh.paused; }, 15000), qPrintable(info()));
+        QTest::qWait(1000);
+        QVERIFY2(hh.position() < 5 && std::abs(gh.position() - hh.position()) < 0.6, qPrintable(info()));
+
+        // Guest opens a local file: it streams it to the room, the host watches it through the room stream
+        hh.lastLoad.clear();
+        gh.load(file2, 300);
+        QVERIFY2(wait([&] { return hh.lastLoad.startsWith("http://127.0.0.1:"); }, 20000), qPrintable(info() + " / " + hh.lastLoad));
+        QCOMPARE(host.mediaGen(), 3);
+        QCOMPARE(host.mediaTitle(), QStringLiteral("Zweiter.mkv"));
+        const QByteArray r = httpGet(hh.lastLoad, "bytes=0-99");
+        QVERIFY2(r.startsWith("HTTP/1.1 206"), r.left(200).constData());
+        QCOMPARE(bodyOf(r), data.left(100));
+        hh.load(hh.lastLoad, 300);
+        QVERIFY2(wait([&] { return !hh.paused && !gh.paused; }, 15000), qPrintable(info()));
+
+        // Control taken back: the guest is pulled back to the room again
+        host.setControl(guest.myId(), false);
+        QVERIFY(wait([&] { return !guest.canControl(); }, 5000));
+        gh.rebase(); gh.base = 200;
+        QVERIFY2(wait([&] { return std::abs(gh.position() - hh.position()) < 0.6; }, 8000), qPrintable(info()));
+        QVERIFY(hh.position() < 50);
+
+        // Everybody may control
+        host.setAllControl(true);
+        QVERIFY(wait([&] { return guest.canControl() && guest.allControl(); }, 5000));
     }
 
     // Members whose PC clock is off: events are stamped with the relay time, so relays accept them
