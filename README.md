@@ -19,7 +19,7 @@ Install each ZIP via *Settings → Plugins → Install plugin…* and restart th
 | **YouTube** | 1.0.1 | Utility | Browse YouTube inside the player – no sign-in needed: search, trending / *For you*, channels, playlists, plus subscriptions, history, watch later and favourites kept by the plugin. Optional: connect your Google account in your default browser. Hover frames on every thumbnail (8 colours, rainbow, glow, zoom), resizable window. `Ctrl+Alt+Y`. [Details](#youtube) |
 | **UVESponsorSkip** | 1.0.2 | Utility | Skips sponsors, intros, outros and more in YouTube videos using the SponsorBlock database – automatically or by key, with *Undo skip*. `Ctrl+Alt+S` / `Ctrl+Alt+Z`. [Details](#uvesponsorskip) |
 | **UVEPreview** | 1.0.1 | Utility | Picture preview above the timeline: hovering over or dragging the progress bar shows a small picture of that position with a time stamp (local video files). [Details](#uvepreview) |
-| **UVEWatchParty** | 1.0.7 | Utility | Watch together in sync with friends – no server, no account, no port forwarding. Rooms with a 6-character ID and optional password, chat, common start, automatic sync. Local files, links (YouTube, Twitch …) and plugin-resolved streams; the host can relay everything so guests need no site plugin. [Details](#uvewatchparty) |
+| **UVEWatchParty** | 1.0.8 | Utility | Watch together in sync with friends – no server, no account, no port forwarding. Rooms with a 6-character ID and optional password, chat, common start, automatic sync; the host can let others control playback and change the medium. Local files, links (YouTube, Twitch …) and plugin-resolved streams; the host can relay everything so guests need no site plugin. [Details](#uvewatchparty) |
 | **UVEinetRadio** | 1.0.3 | Utility | Internet radio from the free Radio Browser catalogue – no account, no API key: search by name, country, language and genre, favourites (also offline), recently played, *Now playing* with artist/title when the station sends them, your own stream addresses and a rotating 3D globe with every station on the map. Plays in the player itself (volume, audio output, playlist). [Details](#uveinetradio) |
 
 ## Twitch Chat
@@ -176,6 +176,10 @@ an account or a port forwarding.
 - **Sync:** play, pause and jumps of the host follow on every device. Guests stay in sync automatically – small drift is
   corrected by a slightly changed speed, local pauses or jumps are brought back to the room by themselves. The host's clock is
   the reference; if the host disappears, the longest connected ready member takes over and the room continues.
+- **Shared control:** by default only the host controls. The host can allow single members (*Control* box next to the name)
+  or everybody (*Everybody may control*) to control the room: their play, pause and seeking apply to everybody, the host
+  included, and a file or link they open becomes the room's new medium (a link is opened by everybody, a local file is
+  streamed from their device). Rights are checked by the host's plugin and survive a host change.
 - **Common start:** when the host starts a new video, it waits at the beginning until everybody has loaded it, then starts for
   all at once (at the latest after 45 s; pressing play starts right away).
 - **What can be watched:**
