@@ -3,7 +3,7 @@
 // @name:de      Ultimate Video Enhancer (Schärfe, HDR, Farben)
 // @namespace    gvf
 // @author       Freak288
-// @version      1.18.0
+// @version      1.18.1
 // @description  Instantly improve every video on any website. Adds real-time sharpening, HDR boost, better colors and contrast to all HTML5 videos.
 // @description:de  Verbessert sofort jedes Video auf jeder Website. Fügt Schärfe, HDR, bessere Farben und Kontrast in Echtzeit hinzu – für alle HTML5-Videos.
 // @match        *://*/*
@@ -442,6 +442,7 @@
         try {
             if (!video || video.__gvfReadyGuardWired) return;
             video.__gvfReadyGuardWired = true;
+            _gvfReadyGuarded.add(video);
             const maybeReady = () => {
                 requestGvfFrameMark(video);
                 if (isGvfVideoFrameReady(video)) video.classList.add(GVF_VIDEO_READY_CLASS);
@@ -464,10 +465,40 @@
                 video.classList.remove(GVF_VIDEO_READY_CLASS);
                 try { scheduleOverlayUpdate(); } catch (_) {}
             };
-            ['loadeddata', 'canplay', 'canplaythrough', 'playing', 'timeupdate', 'pause', 'seeked'].forEach(ev => video.addEventListener(ev, maybeReady, { passive: true }));
-            ['loadstart', 'emptied', 'abort', 'error'].forEach(ev => video.addEventListener(ev, reset, { passive: true }));
+            const LOAD_EVS = ['loadeddata', 'canplay', 'canplaythrough', 'playing', 'timeupdate', 'pause', 'seeked'];
+            const RESET_EVS = ['loadstart', 'emptied', 'abort', 'error'];
+            LOAD_EVS.forEach(ev => video.addEventListener(ev, maybeReady, { passive: true }));
+            RESET_EVS.forEach(ev => video.addEventListener(ev, reset, { passive: true }));
+            // Handler-Referenzen für den Abbau: wenn ein Video dauerhaft aus dem DOM
+            // verschwindet, werden Listener und starke Referenzen wieder entfernt.
+            video.__gvfReadyGuardHandlers = { maybeReady, reset, evs: LOAD_EVS, resetEvs: RESET_EVS };
             maybeReady();
         } catch (_) {}
+    }
+
+    // Weakly-strong hybrid: Registry der verdrahteten Videos (klein) + Sweep über die
+    // vorhandene 500-ms-Sicherheitsprüfung. Verwaiste Videos fallen heraus, die Zahl
+    // verfolgter Elemente sinkt nach dem Entfernen wieder auf den Ausgangswert.
+    const _gvfReadyGuarded = new Set();
+    function cleanupGvfReadyGuards() {
+        if (!_gvfReadyGuarded.size) return;
+        for (const v of Array.from(_gvfReadyGuarded)) {
+            if (v.isConnected) continue;
+            try {
+                const h = v.__gvfReadyGuardHandlers;
+                if (h) {
+                    h.evs.forEach(ev => v.removeEventListener(ev, h.maybeReady));
+                    h.resetEvs.forEach(ev => v.removeEventListener(ev, h.reset));
+                }
+                clearTimeout(v.__gvfReadyFallbackTimer);
+                delete v.__gvfReadyGuardWired;
+                delete v.__gvfReadyGuardHandlers;
+                delete v.__gvfHasDecodedFrame;
+                delete v.__gvfFrameRequestPending;
+                v.classList.remove(GVF_VIDEO_READY_CLASS);
+            } catch (_) { }
+            _gvfReadyGuarded.delete(v);
+        }
     }
 
     // True if any added/removed node is (or contains) an element with one of the given tag names.
@@ -517,10 +548,17 @@
                 refreshGvfVideoReadyClasses();
             });
             // Safety net only — skip work in background tabs and on pages without videos.
+            // Auch der Verwaisten-Sweep läuft hier (kein eigener Timer).
             setInterval(() => {
                 if (document.hidden || !gvfHasVideos()) return;
                 refreshGvfVideoReadyClasses();
+                cleanupGvfReadyGuards();
             }, 500);
+            // Beim Zurückkehren aus dem Hintergrund einmal sofort synchronisieren,
+            // statt bis zu 500 ms auf den nächsten Tick zu warten.
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden && gvfHasVideos()) refreshGvfVideoReadyClasses();
+            }, { passive: true });
         } catch (_) {}
     }
 
@@ -1991,6 +2029,9 @@
         let _video = null;
         let _hasFrame = false;
         let _forceRender = false; // set to true to force one render while paused (e.g. settings changed)
+        // Kontextverlust: Handler-Referenzen bleiben für destroyAll()/Abbau erhalten.
+        let _ctxLost = false;
+        let _boundCtxLost = null, _boundCtxRestored = null;
 
         // Cached layout values — style writes only happen when values actually change
         let _cachedL = null, _cachedT = null, _cachedW = null, _cachedH = null;
@@ -2036,8 +2077,20 @@
         }
 
         function _ensureRawTextureStorage(w, h) {
-            if (!_gl || !_texRaw || !w || !h) return;
+            if (!_gl || !w || !h) return;
             if (_rawTexW === w && _rawTexH === h) return;
+            if (!_texRaw) {
+                // Nach Kontextverlust leer: Textur bei Bedarf neu anlegen.
+                _texRaw = _gl.createTexture();
+                _gl.bindTexture(_gl.TEXTURE_2D, _texRaw);
+                _gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_WRAP_S, _gl.CLAMP_TO_EDGE);
+                _gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_WRAP_T, _gl.CLAMP_TO_EDGE);
+                _gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_MIN_FILTER, _gl.LINEAR);
+                _gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_MAG_FILTER, _gl.LINEAR);
+                _gl.pixelStorei(_gl.UNPACK_FLIP_Y_WEBGL, true);
+                _gl.bindTexture(_gl.TEXTURE_2D, null);
+                _rawTexW = 0; _rawTexH = 0;
+            }
             _gl.activeTexture(_gl.TEXTURE1);
             _gl.bindTexture(_gl.TEXTURE_2D, _texRaw);
             _gl.texImage2D(_gl.TEXTURE_2D, 0, _gl.RGBA8, w, h, 0, _gl.RGBA, _gl.UNSIGNED_BYTE, null);
@@ -2069,6 +2122,35 @@
             return sh;
         }
 
+        // Einmal je verwaltetem Canvas registriert: Kontextverlust abfangen und
+        // die Chain nach der Wiederherstellung mit neuen Programmen/Buffern/
+        // Texturen/Framebufern fortsetzen lassen.
+        function _bindCtxHandlers() {
+            if (!_canvas || _boundCtxLost) return;
+            _boundCtxLost = (e) => {
+                // preventDefault erlaubt dem Browser die Wiederherstellung.
+                try { e.preventDefault(); } catch (_) {}
+                _ctxLost = true;
+                // Defektes Overlay ausblenden: das Video (ggfs. mit SVG/CSS-Filter)
+                // bleibt sichtbar. Die Draw-Schleife läuft weiter, rendert aber nichts.
+                _hideWebglCanvases(true);
+            };
+            _boundCtxRestored = () => {
+                if (!_ctxLost) return;
+                _ctxLost = false;
+                // Alle GL-Objekte der alten Session sind leer: Caches verwerfen,
+                // nächste _doRender baut Programme/Buffer/Texturen/FBOs neu auf.
+                _compiled.clear();
+                _pingFbo = _pongFbo = _pingTex = _pongTex = null;
+                _fboW = _fboH = 0;
+                _texRaw = null; _rawTexW = _rawTexH = 0;
+                _presentRec = null;
+                _forceRender = true;
+            };
+            _canvas.addEventListener('webglcontextlost', _boundCtxLost);
+            _canvas.addEventListener('webglcontextrestored', _boundCtxRestored);
+        }
+
         function _initGL(video) {
             if (_canvas && _gl) return true;
             _canvas = document.createElement('canvas');
@@ -2085,6 +2167,7 @@
                 return false;
             }
             _isWeakGPU = _detectWeakGPU(_gl);
+            _bindCtxHandlers();
             _filteredCanvas = document.createElement('canvas');
             _filteredCtx = _filteredCanvas.getContext('2d', { alpha: false, willReadFrequently: false });
             _texRaw = _gl.createTexture();
@@ -2675,6 +2758,7 @@
         function _drawLoop(timestamp) {
             if (!_alive) return;
             _rafId = requestAnimationFrame(_drawLoop);
+            if (_ctxLost) return; // Kontext verloren: keine GL-Aufrufe bis zur Wiederherstellung
             if (!_video) return;
             if (document.hidden) return;
 
@@ -2760,6 +2844,12 @@
             _alive = false;
             _setCoveredVideo(null);
             if (_rafId) cancelAnimationFrame(_rafId);
+            if (_canvas && _boundCtxLost) {
+                try { _canvas.removeEventListener('webglcontextlost', _boundCtxLost); } catch (_) {}
+                try { _canvas.removeEventListener('webglcontextrestored', _boundCtxRestored); } catch (_) {}
+            }
+            _boundCtxLost = _boundCtxRestored = null;
+            _ctxLost = false;
             if (_canvas && _canvas.isConnected) _canvas.remove();
             _removeAllBlendCanvases();
             if (_gl) {
@@ -9867,6 +9957,8 @@ function downloadBlob(blob, filename) {
 
     // ===================== REAL WEBGL2 CANVAS PIPELINE =====================
     let webglPipeline = null;
+    // Max. Neuinitialisierungen nach Kontextverlust je Sitzung (konfigurierbarer Startwert).
+    let GVF_MAX_CONTEXT_RESTORES = 3;
 
     class WebGL2Pipeline {
         constructor() {
@@ -9877,6 +9969,17 @@ function downloadBlob(blob, filename) {
             this.video = null;
             this.active = false;
             this.rafId = null;
+            this._loopKind = null;  // 'vfc' | 'raf' — welche Abbruch-API zu this.rafId passt
+
+            // Kontextverlust-Behandlung (webglcontextlost / webglcontextrestored)
+            this._ctxLost = false;
+            this._ctxGen = 0;               // je Videositzung hochzählen; späte Ereignisse einer alten Sitzung verwerfen
+            this._ctxGenAtLost = -1;
+            this._restoreAttempts = 0;
+            this._maxRestoreAttempts = GVF_MAX_CONTEXT_RESTORES;
+            this._boundCtxLost = null;      // Handler-Referenzen für den Abbau
+            this._boundCtxRestored = null;
+            this._wasContextFallback = false;
 
             // Uniform locations
             this.uResolution = null;
@@ -10002,6 +10105,108 @@ function downloadBlob(blob, filename) {
             this._boundVisibilityHandler = null;
         }
 
+        // ── WebGL-Kontextverlust ──────────────────────────────────────────────
+        bindContextLossHandlers() {
+            if (!this.canvas || this._boundCtxLost) return;
+            this._boundCtxLost = (e) => {
+                // preventDefault erlaubt dem Browser die Wiederherstellung
+                try { e.preventDefault(); } catch (_) { }
+                this._onContextLost();
+            };
+            this._boundCtxRestored = () => { this._onContextRestored(); };
+            this.canvas.addEventListener('webglcontextlost', this._boundCtxLost);
+            this.canvas.addEventListener('webglcontextrestored', this._boundCtxRestored);
+        }
+
+        unbindContextLossHandlers() {
+            if (this.canvas && this._boundCtxLost) {
+                try { this.canvas.removeEventListener('webglcontextlost', this._boundCtxLost); } catch (_) { }
+            }
+            if (this.canvas && this._boundCtxRestored) {
+                try { this.canvas.removeEventListener('webglcontextrestored', this._boundCtxRestored); } catch (_) { }
+            }
+            this._boundCtxLost = null;
+            this._boundCtxRestored = null;
+        }
+
+        _onContextLost() {
+            this._ctxLost = true;
+            this._ctxGenAtLost = this._ctxGen;
+            this._wasContextFallback = true;
+            this.stopRenderLoop();          // Schleife stoppen, keine weiteren GL-Aufrufe
+            this.firstFrameDrawn = false;
+            // Defektes Overlay ausblenden -> das Originalvideo darunter wird sichtbar.
+            if (this.canvas) this.canvas.style.opacity = '0';
+            // Vorübergehender Ersatzpfad: active=false, damit applyGpuFilter() den
+            // CSS/SVG-Zweig fährt. renderMode (Nutzer-Präferenz) bleibt unangetastet.
+            this.active = false;
+            try { applyFilter({ skipSvgIfPossible: false }); } catch (_) { }
+            try { showToggleNotification('WebGL context lost', false, 'SVG fallback — waiting for context restore'); } catch (_) { }
+            log('WebGL context lost — SVG fallback active');
+        }
+
+        _rebuildGlResources() {
+            const gl = this.gl;
+            if (!gl) throw new Error('no GL context');
+            // Nach einer Wiederherstellung sind alle GL-Objekte leer; die Löschaufrufe
+            // sind No-ops, halten aber den Zustand konsistent.
+            if (this.program) { try { gl.deleteProgram(this.program); } catch (_) { } this.program = null; }
+            if (this.videoTexture) { try { gl.deleteTexture(this.videoTexture); } catch (_) { } this.videoTexture = null; }
+            if (this.vertexBuffer) { try { gl.deleteBuffer(this.vertexBuffer); } catch (_) { } this.vertexBuffer = null; }
+            if (this.texCoordBuffer) { try { gl.deleteBuffer(this.texCoordBuffer); } catch (_) { } this.texCoordBuffer = null; }
+            if (!this.setupShaders()) throw new Error('shader rebuild failed');
+            this.setupBuffers();
+            this.videoTexture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, this.videoTexture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+        }
+
+        _onContextRestored() {
+            if (!this._ctxLost) return;
+            if (this._ctxGenAtLost !== this._ctxGen) {
+                // Spätes Ereignis einer alten Videositzung — nicht mehr reaktivieren.
+                this._ctxLost = false;
+                this._ctxGenAtLost = -1;
+                return;
+            }
+            this._restoreAttempts++;
+            let ok = false;
+            try {
+                if (!this.video) throw new Error('no video attached');
+                this._rebuildGlResources();
+                this.markParamsDirty();
+                this.firstFrameDrawn = false;
+                // Aktuelle Maße übernehmen (Auflösungswechsel während des Ausfalls).
+                this.canvas.width = this.video.videoWidth || this.canvas.width || 640;
+                this.canvas.height = this.video.videoHeight || this.canvas.height || 360;
+                this.canvas.style.opacity = '0';
+                this.active = true;
+                this._ctxLost = false;
+                this._ctxGenAtLost = -1;
+                this.startRenderLoop();
+                this.render(); // zeigt ein Bild, sobald bereit; sonst läuft die Schleife weiter
+                ok = true;
+                log('WebGL context restored after', this._restoreAttempts, 'attempt(s)');
+            } catch (e) {
+                ok = false;
+                logW('[GVF WebGL] context restore failed:', e);
+            }
+            if (!ok || this._restoreAttempts > this._maxRestoreAttempts) {
+                // Obergrenze erreicht oder Restore fehlgeschlagen: Ersatzpfad bleibt aktiv
+                // (Originalvideo sichtbar, CSS/SVG-Filter weiter angewendet).
+                this._ctxLost = false;
+                this._ctxGenAtLost = -1;
+                try { showToggleNotification('WebGL context lost', false, 'SVG fallback active'); } catch (_) { }
+                logW('[GVF WebGL] context restore gave up after', this._restoreAttempts, 'attempt(s) — SVG fallback stays');
+            }
+        }
+
         init() {
             try {
                 // Create visible canvas that will replace the video
@@ -10052,6 +10257,7 @@ if (!gl) {
                 }
 
                 this.setupBuffers();
+                this.bindContextLossHandlers();
                 this.active = true;
                 log('WebGL2 Canvas Pipeline initialized successfully');
                 return true;
@@ -10528,6 +10734,10 @@ if (!gl) {
             }
 
             this.video = video;
+            // Je Videositzung eine eigene Generation, damit verspätete Kontext-
+            // ereignisse keine alte Videositzung reaktivieren.
+            if (this._prevCtxVideo && this._prevCtxVideo !== video) this._ctxGen++;
+            this._prevCtxVideo = video;
             this.firstFrameDrawn = false;
             this.bindHdrWarmupEvents(video);
             this.markHdrWarmup();
@@ -10763,7 +10973,7 @@ if (!gl) {
         }
 
         render() {
-            if (!this.active || !this.gl || !this.video) return;
+            if (!this.active || !this.gl || !this.video || this._ctxLost) return;
 
             const gl = this.gl;
             const video = this.video;
@@ -10915,6 +11125,12 @@ if (!gl) {
                 if (!this.firstFrameDrawn) {
                     this.firstFrameDrawn = true;
                     this.canvas.style.opacity = '1';
+                    // Erst nach einem erfolgreich gezeichneten Bild zurück auf den GPU-Pfad:
+                    // CSS/SVG-Ersatzfilter (Kontextverlust-Fallback) wieder entfernen.
+                    if (this._wasContextFallback) {
+                        this._wasContextFallback = false;
+                        try { applyGpuFilter(); } catch (_) { }
+                    }
                 }
 
             } catch (e) {
@@ -10928,6 +11144,7 @@ if (!gl) {
             const canRVFC = this.video && typeof this.video.requestVideoFrameCallback === 'function';
 
             if (canRVFC) {
+                this._loopKind = 'vfc';
                 const onFrame = (now) => {
                     if (!this.active || !this.video) { this.rafId = null; return; }
                     const throttle = this.getRenderThrottleMs();
@@ -10941,6 +11158,7 @@ if (!gl) {
                 return;
             }
 
+            this._loopKind = 'raf';
             const loop = (timestamp) => {
                 if (!this.active || !this.video) { this.rafId = null; return; }
                 const throttle = this.getRenderThrottleMs();
@@ -10955,21 +11173,35 @@ if (!gl) {
         }
 
         stopRenderLoop() {
-            if (!this.rafId) return;
-            try {
-                // Could be an rAF id or a requestVideoFrameCallback id
-                if (this.video && typeof this.video.cancelVideoFrameCallback === 'function') {
-                    try { this.video.cancelVideoFrameCallback(this.rafId); } catch (_) { }
-                }
-                cancelAnimationFrame(this.rafId);
-            } catch (_) { }
+            const id = this.rafId;
             this.rafId = null;
+            // Fehlende ID explizit prüfen (rVFC-Handles können numerisch klein sein).
+            if (id === null || id === undefined) return;
+            try {
+                // Nur die zur Anforderung passende Abbruch-API verwenden: rAF-Id und
+                // rVFC-Id sind getrennte Nummernkreise.
+                if (this._loopKind === 'vfc') {
+                    if (this.video && typeof this.video.cancelVideoFrameCallback === 'function') {
+                        try { this.video.cancelVideoFrameCallback(id); } catch (_) { }
+                    }
+                } else if (this._loopKind === 'raf') {
+                    cancelAnimationFrame(id);
+                } else {
+                    // Unbekannter Typ (Altbestand): beide APIs probieren, wie bisher.
+                    if (this.video && typeof this.video.cancelVideoFrameCallback === 'function') {
+                        try { this.video.cancelVideoFrameCallback(id); } catch (_) { }
+                    }
+                    cancelAnimationFrame(id);
+                }
+            } catch (_) { }
+            this._loopKind = null;
         }
 
         shutdown() {
             this.active = false;
             this.stopRenderLoop();
             this.unbindHdrWarmupEvents(this.video);
+            this.unbindContextLossHandlers();
 
             if (this.video) {
                 this.video.style.cssText = this.originalStyle || '';
@@ -11001,6 +11233,10 @@ if (!gl) {
             this.wrapper = null;
             this.video = null;
             this.firstFrameDrawn = false;
+            this._loopKind = null;
+            this._ctxLost = false;
+            this._ctxGenAtLost = -1;
+            this._prevCtxVideo = null;
         }
     }
 
@@ -18847,6 +19083,12 @@ if ('lutProfile' in obj) {
         let root = null, canvas = null, ctx = null, line = null, knob = null;
         let video = null, pos = 0.5, raf = 0, dragging = false;
         let lastTime = -1, lastW = 0, lastH = 0, lastRect = null;
+        // Frame-gekoppelte Planung: höchstens ein offener requestVideoFrameCallback je
+        // Vergleich, eine Position-Refresh-Spur (Scroll/Resize) und ein Forced-Update-Flag
+        // für Seek-/Größenänderungen in der Pause.
+        let vfcId = 0, vfcPending = false, posRaf = 0, sizeDirty = true, forcedUpdate = false;
+        let lastPresented = -1;
+        let ro = null, boundV = null, vEvents = null, visHandler = null, fsHandler = null, scrollHandler = null;
 
         function mkLabel(text, side) {
             const l = document.createElement('div');
@@ -18973,7 +19215,10 @@ if ('lutProfile' in obj) {
         }
 
         function draw(force) {
-            const rect = video.getBoundingClientRect();
+            if (!root || !video) return;
+            // Position aus dem vorhandenen Cache (GvfRectCache) — kein Layout-Read pro Frame.
+            const rect = gvfCachedRect(video) || video.getBoundingClientRect();
+            if (!rect) return;
             lastRect = rect;
             place(rect);
             applyPos();
@@ -18985,8 +19230,14 @@ if ('lutProfile' in obj) {
             if (sizeChanged) { canvas.width = cw; canvas.height = ch; lastW = cw; lastH = ch; }
 
             const t = video.currentTime;
-            if (!force && !sizeChanged && t === lastTime && video.paused) return;
+            forcedUpdate = forcedUpdate || sizeDirty;
+            // Pixelkopie nur bei neuem Videobild, Größenwechsel oder erzwungenem Update:
+            // Trennlinien-Ziehen und reine Positionsupdates enden hier, ohne den
+            // Canvas anzufassen. Höstens eine Kopie je Videoframe-Callback.
+            if (!force && !forcedUpdate && !sizeChanged && t === lastTime && video.paused) return;
             lastTime = t;
+            forcedUpdate = false;
+            sizeDirty = false;
 
             const vw = video.videoWidth, vh = video.videoHeight;
             if (!ctx) return;
@@ -19001,17 +19252,154 @@ if ('lutProfile' in obj) {
             try { ctx.drawImage(video, (cw - dw) / 2, (ch - dh) / 2, dw, dh); } catch (_) { }
         }
 
-        function loop() {
+        function ensureVideoBound() {
+            if (video && video.isConnected) {
+                if (boundV !== video) bindVideoEvents(video);
+                return true;
+            }
+            // Quellenwechsel: alte Listener/Callback abmelden, am neuen Video neu starten.
+            const nv = getActiveVideoForCapture();
+            if (!nv) { stop(); return false; }
+            unbindVideoEvents();
+            video = nv;
+            lastTime = -1; lastW = 0; lastH = 0; lastPresented = -1;
+            bindVideoEvents(nv);
+            attach();
+            return true;
+        }
+
+        function scheduleFrames() {
+            if (!root || !video) return;
+            if (typeof video.requestVideoFrameCallback === 'function') {
+                // Genau ein offener Callback je Vergleich (Verzögerung: kein Doppel-Arm).
+                if (!vfcPending) {
+                    vfcPending = true;
+                    try { vfcId = video.requestVideoFrameCallback(onVideoFrame); }
+                    catch (_) { vfcPending = false; }
+                }
+            } else if (!raf) {
+                raf = requestAnimationFrame(fallbackLoop);
+            }
+        }
+
+        function onVideoFrame() {
+            vfcPending = false;
+            vfcId = 0;
+            if (!root) return;
+            if (!ensureVideoBound()) return;
+            if (document.hidden) return; // visibilitychange-Handler rüstet beim Zurückkehren neu aus
+            draw(false);
+            scheduleFrames();
+        }
+
+        // Fallback ohne requestVideoFrameCallback (wie die GLSL-Schleife):_presented-
+        // Framezähler als Näherung plus Zeitprüfung; erzwungene Updates laufen über das
+        // forcedUpdate-Flag und funktionieren daher auch bei Pause/Seek.
+        function fallbackLoop(ts) {
             raf = 0;
             if (!root) return;
-            if (!video || !video.isConnected) {
-                video = getActiveVideoForCapture();
-                if (!video) { stop(); return; }
-                lastTime = -1;
+            if (!ensureVideoBound()) return;
+            let presented = -1;
+            try {
+                const q = (typeof video.getVideoPlaybackQuality === 'function') ? video.getVideoPlaybackQuality() : null;
+                if (q && Number.isFinite(q.totalVideoFrames)) presented = q.totalVideoFrames;
+            } catch (_) { }
+            const frameChanged = presented !== lastPresented;
+            if (presented >= 0) lastPresented = presented;
+            if (!document.hidden && (frameChanged || forcedUpdate)) draw(frameChanged);
+            // Weiterlaufen solange abgespielt oder ein erzwungenes/Größen-Update ansteht.
+            if (!video.paused || forcedUpdate || sizeDirty) raf = requestAnimationFrame(fallbackLoop);
+        }
+
+        // Einmaliges Zeichnen (Seek/Größenwechsel in der Pause), unabhängig vom Framezähler.
+        function oneShot() {
+            if (raf || posRaf) return; // laufende Schleife/Positions-Refresh nimmt es auf
+            raf = requestAnimationFrame(() => { raf = 0; draw(false); });
+        }
+
+        function refreshPos() {
+            posRaf = 0;
+            if (!root || !video) return;
+            const rect = gvfCachedRect(video);
+            if (!rect) return;
+            // Scrollen/Verschieben: nur Ausschnitt und Griffposition, keine Pixelkopie.
+            lastRect = rect;
+            place(rect);
+            applyPos();
+        }
+        function schedulePosRefresh() {
+            if (!root || posRaf) return;
+            posRaf = requestAnimationFrame(refreshPos);
+        }
+
+        function cancelPendingVfc() {
+            if (vfcPending && video && typeof video.cancelVideoFrameCallback === 'function' && vfcId) {
+                try { video.cancelVideoFrameCallback(vfcId); } catch (_) { }
             }
-            attach();
-            draw(false);
-            raf = requestAnimationFrame(loop);
+            vfcPending = false;
+            vfcId = 0;
+        }
+
+        // Quelle leert/wechselt: veraltete Rückrufe verwerfen, Zustand zurücksetzen.
+        function resetFrameState() {
+            cancelPendingVfc();
+            lastTime = -1; lastW = 0; lastH = 0; lastPresented = -1;
+            sizeDirty = true;
+            scheduleFrames();
+        }
+
+        function bindVideoEvents(v) {
+            unbindVideoEvents();
+            boundV = v;
+            vEvents = {
+                play: () => scheduleFrames(),
+                playing: () => scheduleFrames(),
+                seeked: () => { forcedUpdate = true; oneShot(); },
+                emptied: resetFrameState,
+                loadstart: resetFrameState,
+                error: resetFrameState
+            };
+            Object.keys(vEvents).forEach(ev => v.addEventListener(ev, vEvents[ev], { passive: true }));
+
+            // Größenänderung/Vollbild/neues Seitenverhältnis: Maße nachziehen, auch in Pause.
+            if (typeof ResizeObserver !== 'undefined') {
+                ro = new ResizeObserver(() => {
+                    sizeDirty = true;
+                    schedulePosRefresh();
+                    if (video && video.paused) oneShot();
+                });
+                try { ro.observe(v); } catch (_) { }
+            }
+            scrollHandler = () => schedulePosRefresh();
+            window.addEventListener('scroll', scrollHandler, { passive: true, capture: true });
+            fsHandler = () => { attach(); schedulePosRefresh(); scheduleFrames(); };
+            document.addEventListener('fullscreenchange', fsHandler, { passive: true });
+            // Versteckter Tab: Callbacks am ursprünglichen Video abmelden, beim Fortsetzen
+            // genau einmal neu starten.
+            visHandler = () => {
+                if (document.hidden) {
+                    cancelPendingVfc();
+                    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+                } else {
+                    schedulePosRefresh();
+                    scheduleFrames();
+                }
+            };
+            document.addEventListener('visibilitychange', visHandler, { passive: true });
+        }
+
+        function unbindVideoEvents() {
+            if (boundV && vEvents) {
+                Object.keys(vEvents).forEach(ev => {
+                    try { boundV.removeEventListener(ev, vEvents[ev]); } catch (_) { }
+                });
+            }
+            vEvents = null;
+            boundV = null;
+            if (ro) { try { ro.disconnect(); } catch (_) { } ro = null; }
+            if (scrollHandler) { try { window.removeEventListener('scroll', scrollHandler, { passive: true, capture: true }); } catch (_) { } scrollHandler = null; }
+            if (fsHandler) { try { document.removeEventListener('fullscreenchange', fsHandler); } catch (_) { } fsHandler = null; }
+            if (visHandler) { try { document.removeEventListener('visibilitychange', visHandler); } catch (_) { } visHandler = null; }
         }
 
         function start() {
@@ -19020,17 +19408,25 @@ if ('lutProfile' in obj) {
             if (!root) build();
             pos = 0.5;
             lastTime = -1; lastW = 0; lastH = 0; lastRect = null;
+            lastPresented = -1; sizeDirty = true; forcedUpdate = false;
+            boundV = null;
             attach();
+            ensureVideoBound(); // bindet Medien-/Resize-/Scroll-/Visibility-Listener
             draw(true);
-            if (!raf) raf = requestAnimationFrame(loop);
+            scheduleFrames();
             return true;
         }
 
         function stop() {
             if (raf) cancelAnimationFrame(raf);
             raf = 0;
+            if (posRaf) cancelAnimationFrame(posRaf);
+            posRaf = 0;
+            cancelPendingVfc();
+            unbindVideoEvents();
             dragging = false;
             video = null;
+            boundV = null;
             lastRect = null;
             if (root) { try { root.remove(); } catch (_) { } }
             if (knob) { try { knob.remove(); } catch (_) { } }
@@ -19040,7 +19436,7 @@ if ('lutProfile' in obj) {
         // Divider position relative to the visible video content (letterbox excluded)
         function getContentPos() {
             if (!video) return pos;
-            const r = video.getBoundingClientRect();
+            const r = gvfCachedRect(video) || video.getBoundingClientRect();
             const vw = video.videoWidth, vh = video.videoHeight;
             if (!r.width || !vw || !vh) return pos;
             const fit = (getComputedStyle(video).objectFit || 'contain');
@@ -20203,6 +20599,101 @@ if ('lutProfile' in obj) {
 
     var _svgActiveComboOnly = false; // set by renderSliderPreview() while a HUD slider is dragged
 
+    // ── Inkrementelle SVG-Filter-Aktualisierung (Performance-Stand 13.12) ─────────────
+    // Statt bei jedem erzwungenen Aufruf pauschal zu entfernen + neu aufzubauen, baut
+    // jetzt jeder Aufruf in ein losgelöstes Probe-SVG und führt in den lebenden Baum zusammen:
+    //   · gleiche Signatur               -> Early-Return, keine DOM-Arbeit (auch bei force)
+    //   · gleiche Struktur, andere Werte -> reiner Attribut-Abgleich (Node-Identität bleibt)
+    //   · Strukturwechsel                -> nur der betroffene Filter wird getauscht
+    // Der lebende Filter wird erst nach erfolgreichem Aufbau des neuen ersetzt; schlägt der
+    // Aufbau fehl, bleibt die letzte funktionierende Version stehen (data-params unverändert).
+    const SVG_COMBOS = [
+        ['gvf_s', { moody: false, teal: false, vib: false }],
+        ['gvf_sm', { moody: true, teal: false, vib: false }],
+        ['gvf_st', { moody: false, teal: true, vib: false }],
+        ['gvf_sv', { moody: false, teal: false, vib: true }],
+        ['gvf_smt', { moody: true, teal: true, vib: false }],
+        ['gvf_smv', { moody: true, teal: false, vib: true }],
+        ['gvf_stv', { moody: false, teal: true, vib: true }],
+        ['gvf_smtv', { moody: true, teal: true, vib: true }]
+    ];
+    function svgComboOpts(id) {
+        const c = SVG_COMBOS.find(x => x[0] === id);
+        return c ? c[1] : { moody: false, teal: false, vib: false };
+    }
+
+    // Struktur-Fingerabdruck: Tag, strukturrelevante Attribute und (rekursiv) Kinder.
+    // Zwei Filter mit gleichem Fingerabdruck unterscheiden sich nur in Werten
+    // (stdDeviation, k2/k3, Matrix-/Table-Values, …) -> Attribut-Abgleich genügt.
+    function svgFilterStructSig(node) {
+        let sig = node.tagName + '|' +
+            (node.getAttribute('result') || '') + '|' +
+            (node.getAttribute('in') || '') + '|' +
+            (node.getAttribute('in2') || '') + '|' +
+            (node.getAttribute('operator') || '') + '|' +
+            (node.getAttribute('type') || '') + '|' +
+            node.children.length;
+        for (let i = 0; i < node.children.length; i++) sig += ';' + svgFilterStructSig(node.children[i]);
+        return sig;
+    }
+
+    function patchSvgNodeAttrs(oldNode, newNode) {
+        const keep = new Set();
+        const na = newNode.attributes;
+        for (let i = 0; i < na.length; i++) {
+            keep.add(na[i].name);
+            if (oldNode.getAttribute(na[i].name) !== na[i].value) oldNode.setAttribute(na[i].name, na[i].value);
+        }
+        const oa = oldNode.attributes;
+        for (let i = oa.length - 1; i >= 0; i--) {
+            if (!keep.has(oa[i].name)) oldNode.removeAttribute(oa[i].name);
+        }
+    }
+
+    // Ein einzelnes Filter-Element im Platz morphen (gleicher Struktur-Fingerabdruck).
+    // Nur abweichende Attribute werden geschrieben; Node-Identität bleibt erhalten.
+    function patchSvgFilterNode(oldFilter, newFilter) {
+        patchSvgNodeAttrs(oldFilter, newFilter);
+        const oc = oldFilter.children, nc = newFilter.children;
+        const n = Math.min(oc.length, nc.length);
+        for (let i = 0; i < n; i++) patchSvgFilterNode(oc[i], nc[i]);
+        for (let i = n; i < nc.length; i++) oldFilter.appendChild(nc[i]); // adopt from detached probe
+        for (let i = oc.length - 1; i >= nc.length; i--) oldFilter.removeChild(oc[i]);
+    }
+
+    // Probe-SVG-Filter in das lebende SVG führen: gleicher Fingerabdruck -> Attribut-
+    // Abgleich, sonst Austausch des frisch gebauten Filters. Filter, die in der Probe
+    // fehlen (activeOnly-Vorschau), bleiben unangetastet.
+    function syncSvgFiltersIntoLive(liveSvg, probeSvg) {
+        const live = new Map();
+        for (let n = liveSvg.firstElementChild; n; n = n.nextElementSibling) {
+            if (n.tagName === 'filter' && n.getAttribute('id')) live.set(n.getAttribute('id'), n);
+        }
+        // Snapshot zuerst: replaceChild/appendChild holt einen Probe-Filter aus
+        // probeSvg heraus und würde die nextElementSibling-Iteration zerreißen.
+        const probeFilters = [];
+        for (let n = probeSvg.firstElementChild; n; n = n.nextElementSibling) {
+            if (n.tagName === 'filter') probeFilters.push(n);
+        }
+        for (const n of probeFilters) {
+            const id = n.getAttribute('id');
+            const oldF = live.get(id);
+            if (!oldF) { liveSvg.appendChild(n); continue; }
+            if (svgFilterStructSig(oldF) === svgFilterStructSig(n)) patchSvgFilterNode(oldF, n);
+            else liveSvg.replaceChild(n, oldF);
+        }
+    }
+
+    function mkSvgRoot() {
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('width', '0');
+        svg.setAttribute('height', '0');
+        svg.style.position = 'absolute';
+        svg.style.left = '-9999px';
+        svg.style.top = '-9999px';
+        return svg;
+    }
+
     function ensureSvgFilter(force = false) {
         const SL = Number(normSL().toFixed(1));
         const SR = Number(normSR().toFixed(1));
@@ -20217,7 +20708,13 @@ if ('lutProfile' in obj) {
         const P = (profile || 'off');
         const CB = cbFilter;
 
+        // LUT: Key allein genügt nicht — ein Import mit gleichem Namen kann neue Werte
+        // tragen. Inhalt-Hash der 4x5-Matrix in die Signatur aufnehmen.
         const LUTN = String(activeLutProfileKey || 'none');
+        let lutHash = 'none';
+        if (activeLutMatrix4x5 && Array.isArray(activeLutMatrix4x5) && activeLutMatrix4x5.length === 20) {
+            lutHash = activeLutMatrix4x5.map(v => Number(v).toFixed(4)).join(',');
+        }
         const uSig = [
             normU(u_contrast), normU(u_black), normU(u_white), normU(u_highlights), normU(u_shadows),
             normU(u_sat), normU(u_vib), normU(u_sharp), normU(u_gamma), normU(u_grain), normU(u_hue),
@@ -20228,64 +20725,71 @@ if ('lutProfile' in obj) {
         const toneMat = svgToneInFilter() ? svgToneMatrix() : null;
         const toneSig = toneMat ? matToSvgValues(toneMat) : 'none';
         const wsSig = wsEnabled() ? JSON.stringify(wsActive()) : 'off';
-        const fullWant = `${SL}|${SR}|${R}|${A}|${BS}|${BL}|${WL}|${DN}|${EDGE}|${HDR}|${P}|U:${uSig}|CB:${CB}|LUT:${LUTN}|CSVG:${customSig}|TONE:${toneSig}|WS:${wsSig}`;
+        const fullWant = `${SL}|${SR}|${R}|${A}|${BS}|${BL}|${WL}|${DN}|${EDGE}|${HDR}|${P}|U:${uSig}|CB:${CB}|LUT:${LUTN}:${lutHash}|CSVG:${customSig}|TONE:${toneSig}|WS:${wsSig}`;
         // slider preview: only the active combo filter (full set is rebuilt when the drag ends)
         const activeOnly = _svgActiveComboOnly;
         const activeId = activeOnly ? pickComboId() : '';
         const want = activeOnly ? `${fullWant}|ONLY:${activeId}` : fullWant;
 
+        const blackOffset = blackToOffset(BL);
+        const whiteAdj = whiteToHiAdj(WL);
+        const buildInto = (svg, id) => buildFilter(svg, id, svgComboOpts(id), R, A, BS, blackOffset, whiteAdj, DN, EDGE, HDR, P, toneMat);
+
         const existing = document.getElementById(SVG_ID);
         if (existing) {
             const has = existing.getAttribute('data-params') || '';
-            if (activeOnly && (has === want || has === fullWant)) {
-                // value change too small to alter the filter -> nothing to rebuild
+            // Identische Eingaben -> der Baum passt bereits; kein Aufbau, auch nicht bei force.
+            // data-count fängt ab, wenn die Host-Seite einzelne Filterknoten entfernt hat.
+            const countOk = existing.childElementCount === Number(existing.getAttribute('data-count'));
+            if (countOk && (has === want || (activeOnly && has === fullWant))) {
                 updateAutoMatrixInSvg(autoMatrixStr);
                 return;
             }
-            if (has === want && !force) {
-                updateAutoMatrixInSvg(autoMatrixStr);
-                return;
-            }
-            if (has === want && force) {
-                existing.remove();
-            }
-
-            if (!force) {
+            if (activeOnly && !activeId) {
                 updateAutoMatrixInSvg(autoMatrixStr);
                 return;
             }
 
-            existing.remove();
+            // Nur die benötigten Kombinationen außerhalb des aktiven DOM bauen …
+            const probe = mkSvgRoot();
+            try {
+                if (activeOnly) buildInto(probe, activeId);
+                else SVG_COMBOS.forEach(([id]) => buildInto(probe, id));
+            } catch (e) {
+                // Aufbau fehlgeschlagen -> letzte funktionierende Version behalten,
+                // data-params bleibt stehen (neuer Stand gilt als ungültig).
+                logW('[GVF SVG] incremental rebuild failed, keeping previous filter:', e);
+                updateAutoMatrixInSvg(autoMatrixStr);
+                return;
+            }
+            // … und in den lebenden Baum führen: Attribut-Abgleich erhält die Node-Identität,
+            // Strukturwechsel tauschen nur den betroffenen Filter.
+            try {
+                syncSvgFiltersIntoLive(existing, probe);
+            } catch (e) {
+                logW('[GVF SVG] filter merge failed, keeping previous filter:', e);
+                updateAutoMatrixInSvg(autoMatrixStr);
+                return;
+            }
+            existing.setAttribute('data-params', want);
+            existing.setAttribute('data-count', String(existing.childElementCount));
+            if (window.__gvfCounters) window.__gvfSvgRebuilds = (window.__gvfSvgRebuilds || 0) + 1;
+            updateAutoMatrixInSvg(autoMatrixStr);
+            return;
         }
 
-        const svg = document.createElementNS(svgNS, 'svg');
+        // Kein lebendes SVG (Initialaufbau oder von der Host-Seite entfernt): detachiert
+        // bauen und bei Erfolg anhängen. ID + data-params stehen vor dem Anhängen.
+        const svg = mkSvgRoot();
         svg.id = SVG_ID;
         svg.setAttribute('data-params', want);
-        svg.setAttribute('width', '0');
-        svg.setAttribute('height', '0');
-        svg.style.position = 'absolute';
-        svg.style.left = '-9999px';
-        svg.style.top = '-9999px';
-
-        const blackOffset = blackToOffset(BL);
-        const whiteAdj = whiteToHiAdj(WL);
-
-        const combos = [
-            ['gvf_s', { moody: false, teal: false, vib: false }],
-            ['gvf_sm', { moody: true, teal: false, vib: false }],
-            ['gvf_st', { moody: false, teal: true, vib: false }],
-            ['gvf_sv', { moody: false, teal: false, vib: true }],
-            ['gvf_smt', { moody: true, teal: true, vib: false }],
-            ['gvf_smv', { moody: true, teal: false, vib: true }],
-            ['gvf_stv', { moody: false, teal: true, vib: true }],
-            ['gvf_smtv', { moody: true, teal: true, vib: true }]
-        ];
-        combos.forEach(([id, opts]) => {
+        SVG_COMBOS.forEach(([id]) => {
             if (activeOnly && id !== activeId) return;
-            buildFilter(svg, id, opts, R, A, BS, blackOffset, whiteAdj, DN, EDGE, HDR, P, toneMat);
+            buildInto(svg, id);
         });
-
         (document.body || document.documentElement).appendChild(svg);
+        svg.setAttribute('data-count', String(svg.childElementCount));
+        if (window.__gvfCounters) window.__gvfSvgRebuilds = (window.__gvfSvgRebuilds || 0) + 1;
 
         updateAutoMatrixInSvg(autoMatrixStr);
     }
