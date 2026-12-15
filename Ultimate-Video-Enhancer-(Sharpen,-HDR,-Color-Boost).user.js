@@ -3,7 +3,7 @@
 // @name:de      Ultimate Video Enhancer (Schärfe, HDR, Farben)
 // @namespace    gvf
 // @author       Freak288
-// @version      1.18.2
+// @version      1.18.3
 // @description  Instantly improve every video on any website. Adds real-time sharpening, HDR boost, better colors and contrast to all HTML5 videos.
 // @description:de  Verbessert sofort jedes Video auf jeder Website. Fügt Schärfe, HDR, bessere Farben und Kontrast in Echtzeit hinzu – für alle HTML5-Videos.
 // @match        *://*/*
@@ -229,6 +229,7 @@
     const SVG_ID = 'global-video-filter-svg';
     const GPU_SVG_ID = 'gvf-gpu-svg';
     const GPU_GAIN_FILTER_ID = 'gvf-gpu-gain-filter';
+    const GPU_AUTO_FILTER_ID = 'gvf-gpu-auto-filter';
     const GPU_PROFILE_FILTER_ID = 'gvf-gpu-profile-filter';
     const GPU_LUT_FILTER_ID = 'gvf-gpu-lut-filter';
     const WEBGL_CANVAS_ID = 'gvf-webgl-canvas';
@@ -9775,17 +9776,6 @@ function downloadBlob(blob, filename) {
         return out;
     }
 
-    function matBrightnessContrast(br, ct) {
-        const g = br * ct;
-        const off = br * 0.5 * (1 - ct);
-        return [
-            g, 0, 0, 0, off,
-            0, g, 0, 0, off,
-            0, 0, g, 0, off,
-            0, 0, 0, 1, 0
-        ];
-    }
-
     function matSaturation(s) {
         const ir = (1 - s) * LUMA.r;
         const ig = (1 - s) * LUMA.g;
@@ -9918,8 +9908,52 @@ function downloadBlob(blob, filename) {
 
     let autoMatrixStr = matToSvgValues(matIdentity4x5());
     let _autoLastMatrixStr = autoMatrixStr;
+    let _autoLastToneStr = '';
+
+    // Auto Scene Match tone curve, same formula as the WebGL shader:
+    // lift raises shadows and midtones, con is an S-curve. Black and white stay fixed.
+    function autoToneCurve(x, lift, con) {
+        const y = x + lift * 9.4815 * x * Math.pow(1 - x, 3);
+        return y - con * Math.sin(2 * Math.PI * y) / (2 * Math.PI);
+    }
+
+    function autoToneTable() {
+        const lift = autoOn ? AUTO.cur.lift : 0;
+        const con = autoOn ? AUTO.cur.con : 0;
+        const out = [];
+        for (let i = 0; i <= 32; i++) out.push(clamp(autoToneCurve(i / 32, lift, con), 0, 1).toFixed(4));
+        return out.join(' ');
+    }
+
+    function appendAutoToneCurve(filter, inName, result) {
+        const fe = document.createElementNS(svgNS, 'feComponentTransfer');
+        if (inName) fe.setAttribute('in', inName);
+        fe.setAttribute('result', result);
+        fe.setAttribute('color-interpolation-filters', 'sRGB');
+        const table = autoToneTable();
+        ['feFuncR', 'feFuncG', 'feFuncB'].forEach(tag => {
+            const fn = document.createElementNS(svgNS, tag);
+            fn.setAttribute('type', 'table');
+            fn.setAttribute('data-gvf-auto-tone', '1');
+            fn.setAttribute('tableValues', table);
+            fe.appendChild(fn);
+        });
+        filter.appendChild(fe);
+        return result;
+    }
+
+    function updateAutoToneInSvg() {
+        try {
+            const table = autoToneTable();
+            _autoLastToneStr = table;
+            document.querySelectorAll('[data-gvf-auto-tone="1"]').forEach(n => {
+                if (n.getAttribute('tableValues') !== table) n.setAttribute('tableValues', table);
+            });
+        } catch (_) { }
+    }
 
     function updateAutoMatrixInSvg(valuesStr) {
+        updateAutoToneInSvg();
         try {
             const svg = document.getElementById(SVG_ID);
             if (!svg) return;
@@ -9990,6 +10024,7 @@ function downloadBlob(blob, filename) {
             this.uHueRotate = null;
             this.uProfileMatrix = null;
             this.uAutoMatrix = null;
+            this.uAutoTone = null;
             this.uAvgLum = null;
             this.uLutActive = null;
 
@@ -10300,6 +10335,7 @@ if (!gl) {
                 uniform vec2 uHueRotate;    // x:cosHue, y:sinHue
                 uniform mat4 uProfileMatrix;
                 uniform mat4 uAutoMatrix;
+                uniform vec2 uAutoTone;    // x:shadow/midtone lift, y:S-curve amount
                 uniform float uLutActive;
                 uniform float uEdge;
                 uniform float uShadows;    // shadows curve amount
@@ -10387,9 +10423,6 @@ if (!gl) {
                     color.r *= uRGBGain.x;
                     color.g *= uRGBGain.y;
                     color.b *= uRGBGain.z;
-
-                    // Auto Matrix (scene match — applied early, in raw space)
-                    color = applyColorMatrix(color, uAutoMatrix);
 
                     // Decode to perceptual space (approx sRGB gamma) so ops match CSS filter behavior
                     color = pow(max(color, vec3(0.0001)), vec3(1.0 / 2.2));
@@ -10603,6 +10636,17 @@ if (!gl) {
                         color = clamp((denoised + (cn + cs + ce + cw2) * amp) * rcpW, 0.0, 1.0);
                     }
 
+                    // Auto Matrix (scene match): after the denoise passes, because those rebuild the
+                    // color from the source texture and would discard it
+                    color = applyColorMatrix(color, uAutoMatrix);
+                    // Auto tone curve (see autoToneCurve): black and white stay fixed
+                    if (uAutoTone.x > 0.0001 || uAutoTone.y > 0.0001) {
+                        vec3 at = clamp(color, 0.0, 1.0);
+                        vec3 ai = 1.0 - at;
+                        at += uAutoTone.x * 9.4815 * at * ai * ai * ai;
+                        color = at - uAutoTone.y * sin(6.2831853 * at) * 0.1591549;
+                    }
+
                     // LUT — applied last in sRGB space so desaturation/grading is fully respected
                     if (uLutActive > 0.5) {
                         color = clamp(applyColorMatrix(color, uProfileMatrix), 0.0, 1.0);
@@ -10678,6 +10722,7 @@ if (!gl) {
             this.uHueRotate = gl.getUniformLocation(this.program, 'uHueRotate');
             this.uProfileMatrix = gl.getUniformLocation(this.program, 'uProfileMatrix');
             this.uAutoMatrix = gl.getUniformLocation(this.program, 'uAutoMatrix');
+            this.uAutoTone = gl.getUniformLocation(this.program, 'uAutoTone');
             this.uEdge = gl.getUniformLocation(this.program, 'uEdge');
             this.uShadows = gl.getUniformLocation(this.program, 'uShadows');
             this.uLevels = gl.getUniformLocation(this.program, 'uLevels');
@@ -11103,6 +11148,7 @@ if (!gl) {
                     }
                 }
                 gl.uniformMatrix4fv(this.uAutoMatrix, false, this._autoMatrix);
+                gl.uniform2f(this.uAutoTone, autoOn ? AUTO.cur.lift : 0, autoOn ? AUTO.cur.con : 0);
 
                 gl.activeTexture(gl.TEXTURE0);
                 gl.bindTexture(gl.TEXTURE_2D, this.videoTexture);
@@ -11357,7 +11403,7 @@ if (!gl) {
 
         if (autoOn && AUTO.cur) {
             if (AUTO.cur.br !== 1.0) filters.push(`brightness(${AUTO.cur.br.toFixed(2)})`);
-            if (AUTO.cur.ct !== 1.0) filters.push(`contrast(${AUTO.cur.ct.toFixed(2)})`);
+            if (document.getElementById(GPU_AUTO_FILTER_ID)) filters.push(`url(#${GPU_AUTO_FILTER_ID})`);
         }
 
         const uniqueFilters = [...new Set(filters.filter(f => f && f.length > 0))];
@@ -11390,8 +11436,8 @@ if (!gl) {
         tBoostUntil: 0,
         tBoostStart: 0,
         lastSig: null,
-        cur: { br: 1.0, ct: 1.0, sat: 1.0, hue: 0.0 },
-        tgt: { br: 1.0, ct: 1.0, sat: 1.0, hue: 0.0 },
+        cur: { br: 1.0, lift: 0.0, con: 0.0, sat: 1.0, hue: 0.0 },
+        tgt: { br: 1.0, lift: 0.0, con: 0.0, sat: 1.0, hue: 0.0 },
 
         scoreEma: 0,
         scoreAlpha: 0.16,
@@ -11406,7 +11452,13 @@ if (!gl) {
         lastAppliedMs: 0,
 
         statsEma: null,
-        statsAlpha: 0.06,
+        // Transitions are time based (independent of the analyzer fps) and slow enough
+        // that the change is not noticed while watching.
+        statsTauMs: 5000,     // averaging of the scene analysis
+        smoothTauMs: 12000,   // fade to new values (~2/3 after 12 s)
+        protectTauMs: 2500,   // fade out of a gain that is too strong for the highlights
+        lastSmoothMs: 0,
+        settleUntilMs: 0,     // keep updating until then, even on still images
         lastStatsMs: 0,
 
         blink: false,
@@ -11587,10 +11639,24 @@ if (!gl) {
         const h = imgData.height;
         const stride = w * 4;
 
+        // Skip black bars that are part of the video (letterbox/pillarbox), otherwise the
+        // scene looks darker and more contrasty than it is. Only equal bars on both sides count.
+        const dark = (x, y) => {
+            const i = (y * w + x) * 4;
+            return d[i] <= 18 && d[i + 1] <= 18 && d[i + 2] <= 18;
+        };
+        const rowDark = (y) => { for (let x = 0; x < w; x += stepPx) if (!dark(x, y)) return false; return true; };
+        const colDark = (x) => { for (let y = 0; y < h; y += stepPx) if (!dark(x, y)) return false; return true; };
+        let barY = 0, barX = 0;
+        while (barY < h * 0.3 && rowDark(barY) && rowDark(h - 1 - barY)) barY++;
+        while (barX < w * 0.35 && colDark(barX) && colDark(w - 1 - barX)) barX++;
+        if (barY >= h * 0.3) barY = 0;   // (almost) black frame, not bars
+        if (barX >= w * 0.35) barX = 0;
+
         let count = 0;
-        for (let y = 0; y < h; y += stepPx) {
+        for (let y = barY; y < h - barY; y += stepPx) {
             let idx = y * stride;
-            for (let x = 0; x < w; x += stepPx) {
+            for (let x = barX; x < w - barX; x += stepPx) {
                 const i = idx + x * 4;
                 const r = d[i] / 255;
                 const g = d[i + 1] / 255;
@@ -11704,9 +11770,15 @@ if (!gl) {
         return cur + d * a;
     }
 
-    function updateStatsAveraging(sig) {
-        const a = clamp(AUTO.statsAlpha, 0.05, 0.95);
+    // Share of the remaining distance to cover after dtMs for a given time constant
+    function timeAlpha(dtMs, tauMs) {
+        return 1 - Math.exp(-clamp(dtMs, 0, 1000) / tauMs);
+    }
+
+    function updateStatsAveraging(sig, dtMs) {
+        const a = timeAlpha(dtMs, AUTO.statsTauMs);
         if (!AUTO.statsEma) {
+            AUTO.settleUntilMs = nowMs() + AUTO.smoothTauMs * 4;
             AUTO.statsEma = { ...sig };
             return AUTO.statsEma;
         }
@@ -11721,22 +11793,17 @@ if (!gl) {
         e.skin = (e.skin ?? sig.skin) * (1 - a) + sig.skin * a;
         // Follow rising highlights quickly (protection), falling ones slowly (no pumping)
         const hiPrev = e.hi ?? sig.hi;
-        const ah = sig.hi > hiPrev ? Math.max(a, 0.35) : a;
+        const ah = sig.hi > hiPrev ? timeAlpha(dtMs, 1500) : a;
         e.hi = hiPrev * (1 - ah) + sig.hi * ah;
         e.__cutScore = sig.__cutScore;
         return e;
     }
 
-    // Highlight protection: largest brightness/contrast the scene can take without
-    // blowing out bright areas (faces, lamps, white clothes) in an otherwise dark frame.
-    // The limits are conservative because the other enhancements also raise highlights.
-    function getAutoHighlightLimits(hi) {
+    // Highlight protection: largest even brightness gain the scene can take without
+    // blowing out bright areas. Scenes with highlights only get the tone curve.
+    function getAutoMaxBrightness(hi) {
         const h = clamp(Number.isFinite(hi) ? hi : 1, 0, 1);
-        const headroom = clamp((0.55 - h) / 0.30, 0, 1);
-        return {
-            br: 1.0 + 0.22 * headroom,
-            ct: 1.0 + clamp((0.90 - h) / 0.40, 0, 1) * 0.30
-        };
+        return 1.0 + 0.22 * clamp((0.55 - h) / 0.30, 0, 1);
     }
 
     function updateAutoTargetsFromStats(sig) {
@@ -11744,15 +11811,15 @@ if (!gl) {
 
         const targetY = 0.50;
         const errY = clamp(targetY - sig.mY, -0.22, 0.22);
-        const limits = getAutoHighlightLimits(sig.hi);
         // A low average alone does not mean underexposed: only lift scenes without highlights
-        const br = clamp(1.0 + errY * 0.85, 0.78, limits.br);
+        const br = clamp(1.0 + errY * 0.85, 0.78, getAutoMaxBrightness(sig.hi));
 
-        // Flat scenes get more contrast; contrast is never reduced below 1.0,
-        // because ct < 1 lifts the black point (milky veil).
-        const targetSd = 0.23;
-        const errSd = clamp(targetSd - sig.sdY, -0.18, 0.18);
-        const ct = clamp(1.0 + errSd * 0.85, 1.0, limits.ct);
+        // Dark scenes: lift shadows and midtones with a curve, highlights stay where they are.
+        // lift = maximum raise (reached at 25% brightness)
+        const lift = clamp((0.62 - sig.mY) / 0.32, 0, 1) * 0.10;
+
+        // Flat scenes get an S-curve. Less of it in dark scenes, so shadows are not crushed.
+        const con = clamp((0.25 - sig.sdY) * 4.0, 0, 0.45) * clamp(sig.mY / 0.35, 0, 1);
 
         // Pale scenes get more saturation; saturation is never reduced (washed-out look).
         // Uses relative saturation so dark scenes don't get boosted, and backs off
@@ -11769,20 +11836,21 @@ if (!gl) {
         }
 
         AUTO.tgt.br = clamp(1.0 + (br - 1.0) * s, 0.78, 1.22);
-        AUTO.tgt.ct = clamp(1.0 + (ct - 1.0) * s, 1.0, 1.30);
+        AUTO.tgt.lift = lift * s;
+        AUTO.tgt.con = con * s;
         AUTO.tgt.sat = clamp(1.0 + (sat - 1.0) * s, 1.0, 1.15);
         AUTO.tgt.hue = clamp(0.0 + (hue - 0.0) * s, -12.0, 12.0);
     }
 
-    function updateAutoSmoothing(isCut) {
-        const a = isCut ? 0.10 : 0.025;
-        // Remove a boost that is too strong for the current highlights quickly
-        const limits = getAutoHighlightLimits(AUTO.statsEma ? AUTO.statsEma.hi : 1);
-        const aBr = AUTO.cur.br > limits.br ? 0.30 : a;
-        const aCt = AUTO.cur.ct > limits.ct ? 0.30 : a;
-        AUTO.cur.br  = approach(AUTO.cur.br,  AUTO.tgt.br,  aBr, 0.003);
-        AUTO.cur.ct  = approach(AUTO.cur.ct,  AUTO.tgt.ct,  aCt, 0.003);
-        AUTO.cur.sat = approach(AUTO.cur.sat, AUTO.tgt.sat, a, 0.004);
+    function updateAutoSmoothing(dtMs) {
+        const a = timeAlpha(dtMs, AUTO.smoothTauMs);
+        // Remove a gain that is too strong for the current highlights quickly
+        const maxBr = getAutoMaxBrightness(AUTO.statsEma ? AUTO.statsEma.hi : 1);
+        const aBr = AUTO.cur.br > maxBr ? timeAlpha(dtMs, AUTO.protectTauMs) : a;
+        AUTO.cur.br   = approach(AUTO.cur.br,   AUTO.tgt.br,   aBr, 0.001);
+        AUTO.cur.lift = approach(AUTO.cur.lift, AUTO.tgt.lift, a, 0.0005);
+        AUTO.cur.con  = approach(AUTO.cur.con,  AUTO.tgt.con,  a, 0.002);
+        AUTO.cur.sat = approach(AUTO.cur.sat, AUTO.tgt.sat, a, 0.001);
         AUTO.cur.hue = approach(AUTO.cur.hue, AUTO.tgt.hue, a, 0.06);
         AUTO.cur.hue = wrapHueDeg(AUTO.cur.hue);
     }
@@ -11791,7 +11859,6 @@ if (!gl) {
         if (!autoOn) return matIdentity4x5();
 
         const br = clamp(AUTO.cur.br, 0.78, 1.22);
-        const ct = clamp(AUTO.cur.ct, 1.0, 1.30);
         const sat = clamp(AUTO.cur.sat, 1.0, 1.15);
         const hue = clamp(AUTO.cur.hue, -12, 12);
 
@@ -11799,7 +11866,7 @@ if (!gl) {
 
         m = matMul4x5(matHueRotate(hue), m);
         m = matMul4x5(matSaturation(sat), m);
-        m = matMul4x5(matBrightnessContrast(br, ct), m);
+        m = matMul4x5(matCssBrightness(br), m);
 
         return m;
     }
@@ -11808,7 +11875,8 @@ if (!gl) {
         const m = buildAutoMatrixValues();
         const valuesStr = matToSvgValues(m);
 
-        if (valuesStr === _autoLastMatrixStr) return;
+        const toneStr = autoToneTable();
+        if (valuesStr === _autoLastMatrixStr && toneStr === _autoLastToneStr) return;
         autoMatrixStr = valuesStr;
         _autoLastMatrixStr = valuesStr;
 
@@ -11817,6 +11885,7 @@ if (!gl) {
 
         // Before the throttle: otherwise the last correction step could be skipped for good
         updateAutoMatrixInSvg(autoMatrixStr);
+        if (webglPipeline && webglPipeline.active) webglPipeline.markParamsDirty();
 
         const t = nowMs();
         if ((t - _autoLastStyleStamp) < 300) return;
@@ -11973,7 +12042,17 @@ if (!gl) {
                 const isCut = detectCut(sigRaw, AUTO.lastSig);
                 AUTO.lastSig = sigRaw;
 
-                const sig = updateStatsAveraging(sigRaw);
+                // Black frame (fade): nothing to analyse, keep the current correction
+                if (sigRaw.hi < 0.05) {
+                    setAutoDotState('idle');
+                    scheduleNext(ADAPTIVE_FPS.current);
+                    return;
+                }
+
+                const tStats = nowMs();
+                const dtMs = AUTO.lastSmoothMs ? tStats - AUTO.lastSmoothMs : 0;
+                AUTO.lastSmoothMs = tStats;
+                const sig = updateStatsAveraging(sigRaw, dtMs);
 
                 if (isCut) {
                     AUTO.tBoostStart = nowMs();
@@ -11985,9 +12064,8 @@ if (!gl) {
 
                 const hasMotion = (AUTO.motionFrames >= AUTO.motionMinFrames);
                 // Also correct still images, otherwise an earlier boost would stay frozen on them
-                const limits = getAutoHighlightLimits(sig.hi);
-                const overLimit = AUTO.cur.br > limits.br || AUTO.cur.ct > limits.ct;
-                const allowUpdate = isCut || hasMotion || overLimit;
+                const overLimit = AUTO.cur.br > getAutoMaxBrightness(sig.hi);
+                const allowUpdate = isCut || hasMotion || overLimit || tStats < AUTO.settleUntilMs;
 
                 let fps = ADAPTIVE_FPS.current;
                 if (allowUpdate) {
@@ -11996,7 +12074,7 @@ if (!gl) {
 
                 if (allowUpdate) {
                     updateAutoTargetsFromStats(sig);
-                    updateAutoSmoothing(isCut);
+                    updateAutoSmoothing(dtMs);
                     setAutoMatrixAndApply();
 
                     AUTO.blink = !AUTO.blink;
@@ -12013,7 +12091,7 @@ if (!gl) {
                         `update=${allowUpdate ? 'YES' : 'NO'}`,
                         `motion=${motion.toFixed(4)} ema=${AUTO.motionEma.toFixed(4)} thr=${AUTO.motionThresh.toFixed(3)} frames=${AUTO.motionFrames}/${AUTO.motionMinFrames}`,
                         `raw=${rawScore.toFixed(3)} emaScore=${AUTO.scoreEma.toFixed(3)}`,
-                        `avgY=${(sig.mY || 0).toFixed(3)} avgSd=${(sig.sdY || 0).toFixed(3)} avgCh=${(sig.mCh || 0).toFixed(3)} hi=${(sig.hi || 0).toFixed(3)} tgtBr=${AUTO.tgt.br.toFixed(3)} sat=${(sig.mSat || 0).toFixed(3)} skin=${(sig.skin || 0).toFixed(3)} tgtSat=${AUTO.tgt.sat.toFixed(3)}`
+                        `avgY=${(sig.mY || 0).toFixed(3)} avgSd=${(sig.sdY || 0).toFixed(3)} avgCh=${(sig.mCh || 0).toFixed(3)} hi=${(sig.hi || 0).toFixed(3)} tgtBr=${AUTO.tgt.br.toFixed(3)} lift=${AUTO.tgt.lift.toFixed(3)} con=${AUTO.tgt.con.toFixed(3)} sat=${(sig.mSat || 0).toFixed(3)} skin=${(sig.skin || 0).toFixed(3)} tgtSat=${AUTO.tgt.sat.toFixed(3)}`
                     );
                 }
 
@@ -12079,8 +12157,8 @@ if (!gl) {
             AUTO.statsEma = null;
             AUTO.tBoostUntil = 0;
             AUTO.tBoostStart = 0;
-            AUTO.tgt = { br: 1.0, ct: 1.0, sat: 1.0, hue: 0.0 };
-            AUTO.cur = { br: 1.0, ct: 1.0, sat: 1.0, hue: 0.0 };
+            AUTO.tgt = { br: 1.0, lift: 0.0, con: 0.0, sat: 1.0, hue: 0.0 };
+            AUTO.cur = { br: 1.0, lift: 0.0, con: 0.0, sat: 1.0, hue: 0.0 };
             AUTO.drmBlocked = false;
             AUTO.blockUntilMs = 0;
             AUTO.lastAppliedMs = 0;
@@ -18367,6 +18445,25 @@ if ('lutProfile' in obj) {
         return svg;
     }
 
+    // Auto Scene Match tone curve for the CSS path of GPU mode
+    function syncGpuAutoFilter() {
+        const old = document.getElementById(GPU_AUTO_FILTER_ID);
+        if (!autoOn) {
+            if (old) old.remove();
+            return;
+        }
+        if (old) {
+            updateAutoToneInSvg();
+            return;
+        }
+        const svg = ensureGpuSvgHost();
+        if (!svg) return;
+        const f = document.createElementNS(svgNS, 'filter');
+        f.setAttribute('id', GPU_AUTO_FILTER_ID);
+        appendAutoToneCurve(f, '', 'a_tone');
+        (svg.querySelector('defs') || svg).appendChild(f);
+    }
+
     function upsertGpuGainFilter() {
         const svg = ensureGpuSvgHost();
         if (!svg) return;
@@ -18610,6 +18707,7 @@ if ('lutProfile' in obj) {
             document.head.appendChild(style);
         }
 
+        syncGpuAutoFilter();
         let gpuFilterString = getGpuFilterString();
 
         if (gpuProfileMatrixActive()) {
@@ -20578,7 +20676,7 @@ if ('lutProfile' in obj) {
         autoCM.setAttribute('data-gvf-auto', '1');
         autoCM.setAttribute('values', autoMatrixStr || matToSvgValues(matIdentity4x5()));
         filter.appendChild(autoCM);
-        last = 'r_auto';
+        last = appendAutoToneCurve(filter, 'r_auto', 'r_auto_tone');
 
         // Inject enabled SVG-type custom filter codes into filter pipeline (WebGL entries handled separately)
         if (Array.isArray(customSvgCodes)) {
@@ -21308,7 +21406,7 @@ if ('lutProfile' in obj) {
             adaptiveFps: { min: ADAPTIVE_FPS.MIN, max: ADAPTIVE_FPS.MAX, current: ADAPTIVE_FPS.current },
             motionThresh: AUTO.motionThresh,
             motionMinFrames: AUTO.motionMinFrames,
-            statsAlpha: AUTO.statsAlpha,
+            smoothTauMs: AUTO.smoothTauMs,
             gpuPipeline: renderMode === 'gpu',
             branchlessShader: true,
             debug: debug,
