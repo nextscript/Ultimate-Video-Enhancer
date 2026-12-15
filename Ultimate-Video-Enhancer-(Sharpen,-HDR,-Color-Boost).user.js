@@ -3,7 +3,7 @@
 // @name:de      Ultimate Video Enhancer (Schärfe, HDR, Farben)
 // @namespace    gvf
 // @author       Freak288
-// @version      1.18.1
+// @version      1.18.2
 // @description  Instantly improve every video on any website. Adds real-time sharpening, HDR boost, better colors and contrast to all HTML5 videos.
 // @description:de  Verbessert sofort jedes Video auf jeder Website. Fügt Schärfe, HDR, bessere Farben und Kontrast in Echtzeit hinzu – für alle HTML5-Videos.
 // @match        *://*/*
@@ -11580,6 +11580,7 @@ if (!gl) {
         let sumCh = 0;
         let sumSatRel = 0, satRelCount = 0;
         let skinCount = 0;
+        const peakHist = new Uint16Array(256);
 
         const stepPx = 2;
         const w = imgData.width;
@@ -11603,6 +11604,7 @@ if (!gl) {
                 const mx = Math.max(r, g, b);
                 const mn = Math.min(r, g, b);
                 sumCh += (mx - mn);
+                peakHist[Math.max(d[i], d[i + 1], d[i + 2])]++;
 
                 // Relative saturation (independent of brightness), so dark scenes
                 // are not mistaken for pale ones and pushed into oversaturation.
@@ -11636,7 +11638,12 @@ if (!gl) {
         const mSat = satRelCount > 0 ? (sumSatRel / satRelCount) : 0.25;
         const skin = skinCount * inv;
 
-        return { mR, mG, mB, mY, sdY, mCh, mSat, skin };
+        // Highlight level: 95th percentile of the brightest channel. Small overlays
+        // (titles, logos) stay below 5% of the frame and do not affect it.
+        let hi = 255;
+        for (let above = peakHist[255]; hi > 0 && above < count * 0.05; above += peakHist[hi]) hi--;
+
+        return { mR, mG, mB, mY, sdY, mCh, mSat, skin, hi: hi / 255 };
     }
 
     function computeMotionFromImage(imgData) {
@@ -11712,8 +11719,24 @@ if (!gl) {
         e.mCh = e.mCh * (1 - a) + sig.mCh * a;
         e.mSat = (e.mSat ?? sig.mSat) * (1 - a) + sig.mSat * a;
         e.skin = (e.skin ?? sig.skin) * (1 - a) + sig.skin * a;
+        // Follow rising highlights quickly (protection), falling ones slowly (no pumping)
+        const hiPrev = e.hi ?? sig.hi;
+        const ah = sig.hi > hiPrev ? Math.max(a, 0.35) : a;
+        e.hi = hiPrev * (1 - ah) + sig.hi * ah;
         e.__cutScore = sig.__cutScore;
         return e;
+    }
+
+    // Highlight protection: largest brightness/contrast the scene can take without
+    // blowing out bright areas (faces, lamps, white clothes) in an otherwise dark frame.
+    // The limits are conservative because the other enhancements also raise highlights.
+    function getAutoHighlightLimits(hi) {
+        const h = clamp(Number.isFinite(hi) ? hi : 1, 0, 1);
+        const headroom = clamp((0.55 - h) / 0.30, 0, 1);
+        return {
+            br: 1.0 + 0.22 * headroom,
+            ct: 1.0 + clamp((0.90 - h) / 0.40, 0, 1) * 0.30
+        };
     }
 
     function updateAutoTargetsFromStats(sig) {
@@ -11721,13 +11744,15 @@ if (!gl) {
 
         const targetY = 0.50;
         const errY = clamp(targetY - sig.mY, -0.22, 0.22);
-        const br = clamp(1.0 + errY * 0.85, 0.78, 1.22);
+        const limits = getAutoHighlightLimits(sig.hi);
+        // A low average alone does not mean underexposed: only lift scenes without highlights
+        const br = clamp(1.0 + errY * 0.85, 0.78, limits.br);
 
         // Flat scenes get more contrast; contrast is never reduced below 1.0,
         // because ct < 1 lifts the black point (milky veil).
         const targetSd = 0.23;
         const errSd = clamp(targetSd - sig.sdY, -0.18, 0.18);
-        const ct = clamp(1.0 + errSd * 0.85, 1.0, 1.30);
+        const ct = clamp(1.0 + errSd * 0.85, 1.0, limits.ct);
 
         // Pale scenes get more saturation; saturation is never reduced (washed-out look).
         // Uses relative saturation so dark scenes don't get boosted, and backs off
@@ -11751,8 +11776,12 @@ if (!gl) {
 
     function updateAutoSmoothing(isCut) {
         const a = isCut ? 0.10 : 0.025;
-        AUTO.cur.br  = approach(AUTO.cur.br,  AUTO.tgt.br,  a, 0.003);
-        AUTO.cur.ct  = approach(AUTO.cur.ct,  AUTO.tgt.ct,  a, 0.003);
+        // Remove a boost that is too strong for the current highlights quickly
+        const limits = getAutoHighlightLimits(AUTO.statsEma ? AUTO.statsEma.hi : 1);
+        const aBr = AUTO.cur.br > limits.br ? 0.30 : a;
+        const aCt = AUTO.cur.ct > limits.ct ? 0.30 : a;
+        AUTO.cur.br  = approach(AUTO.cur.br,  AUTO.tgt.br,  aBr, 0.003);
+        AUTO.cur.ct  = approach(AUTO.cur.ct,  AUTO.tgt.ct,  aCt, 0.003);
         AUTO.cur.sat = approach(AUTO.cur.sat, AUTO.tgt.sat, a, 0.004);
         AUTO.cur.hue = approach(AUTO.cur.hue, AUTO.tgt.hue, a, 0.06);
         AUTO.cur.hue = wrapHueDeg(AUTO.cur.hue);
@@ -11786,6 +11815,9 @@ if (!gl) {
         AUTO.lastGoodMatrixStr = _autoLastMatrixStr;
         AUTO.lastAppliedMs = nowMs();
 
+        // Before the throttle: otherwise the last correction step could be skipped for good
+        updateAutoMatrixInSvg(autoMatrixStr);
+
         const t = nowMs();
         if ((t - _autoLastStyleStamp) < 300) return;
         _autoLastStyleStamp = t;
@@ -11795,7 +11827,6 @@ if (!gl) {
             log('AutoMatrix updated:', autoMatrixStr);
         }
 
-        updateAutoMatrixInSvg(autoMatrixStr);
         applyFilter({ skipSvgIfPossible: true });
     }
 
@@ -11953,7 +11984,10 @@ if (!gl) {
                 const rawScore = clamp(sigRaw.__cutScore || 0, 0, 1);
 
                 const hasMotion = (AUTO.motionFrames >= AUTO.motionMinFrames);
-                const allowUpdate = isCut || hasMotion;
+                // Also correct still images, otherwise an earlier boost would stay frozen on them
+                const limits = getAutoHighlightLimits(sig.hi);
+                const overLimit = AUTO.cur.br > limits.br || AUTO.cur.ct > limits.ct;
+                const allowUpdate = isCut || hasMotion || overLimit;
 
                 let fps = ADAPTIVE_FPS.current;
                 if (allowUpdate) {
@@ -11979,7 +12013,7 @@ if (!gl) {
                         `update=${allowUpdate ? 'YES' : 'NO'}`,
                         `motion=${motion.toFixed(4)} ema=${AUTO.motionEma.toFixed(4)} thr=${AUTO.motionThresh.toFixed(3)} frames=${AUTO.motionFrames}/${AUTO.motionMinFrames}`,
                         `raw=${rawScore.toFixed(3)} emaScore=${AUTO.scoreEma.toFixed(3)}`,
-                        `avgY=${(sig.mY || 0).toFixed(3)} avgSd=${(sig.sdY || 0).toFixed(3)} avgCh=${(sig.mCh || 0).toFixed(3)} sat=${(sig.mSat || 0).toFixed(3)} skin=${(sig.skin || 0).toFixed(3)} tgtSat=${AUTO.tgt.sat.toFixed(3)}`
+                        `avgY=${(sig.mY || 0).toFixed(3)} avgSd=${(sig.sdY || 0).toFixed(3)} avgCh=${(sig.mCh || 0).toFixed(3)} hi=${(sig.hi || 0).toFixed(3)} tgtBr=${AUTO.tgt.br.toFixed(3)} sat=${(sig.mSat || 0).toFixed(3)} skin=${(sig.skin || 0).toFixed(3)} tgtSat=${AUTO.tgt.sat.toFixed(3)}`
                     );
                 }
 
@@ -12046,6 +12080,7 @@ if (!gl) {
             AUTO.tBoostUntil = 0;
             AUTO.tBoostStart = 0;
             AUTO.tgt = { br: 1.0, ct: 1.0, sat: 1.0, hue: 0.0 };
+            AUTO.cur = { br: 1.0, ct: 1.0, sat: 1.0, hue: 0.0 };
             AUTO.drmBlocked = false;
             AUTO.blockUntilMs = 0;
             AUTO.lastAppliedMs = 0;
