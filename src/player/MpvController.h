@@ -3,6 +3,7 @@
 #include <QMutex>
 #include <QRect>
 #include <atomic>
+#include <memory>
 #include <QImage>
 #include <QObject>
 #include <QStringList>
@@ -10,8 +11,10 @@
 
 struct mpv_handle;
 struct mpv_event;
+struct mpv_stream_cb_info;
 
 namespace uve {
+namespace fmp4 { class IndexedFile; }
 
 // Adapter um libmpv (Client-API). Lebt im GUI-Thread; mpv-Ereignisse werden über den
 // Wakeup-Callback per Qt::QueuedConnection eingesammelt (kein blockierendes Polling).
@@ -59,6 +62,8 @@ public:
 
     State state() const { return m_state; }
     double position() const { return m_position; }
+    // Prüfung, ob eine Datei ohne Vorab-Durchlauf geöffnet wird (siehe FragmentedMp4.h); läuft im Hintergrund. Für Tests austauschbar.
+    void setDirectStartCheck(bool (*check)(const QString &path)) { m_directStartCheck = check; }
     double duration() const { return m_duration; }
     bool paused() const { return m_paused; }
     double volume() const { return m_volume; }
@@ -187,6 +192,8 @@ private slots:
 private:
     static void wakeup(void *ctx);
     void handleEvent(mpv_event *e);
+    void prepareFile(quint64 hookId);
+    void updateDuration();
     void handlePropertyChange(const QString &name, const QVariant &value);
     void setState(State s, const QString &error = {});
     void updateTracks(const QVariant &trackList);
@@ -196,6 +203,14 @@ private:
     mpv_handle *m_mpv = nullptr;
     State m_state = Idle;
     double m_position = 0, m_duration = 0, m_volume = 100, m_speed = 1;
+    bool (*m_directStartCheck)(const QString &path);
+    // Aufnahme mit nachgebildetem Inhaltsverzeichnis; mpv öffnet sie in einem eigenen Thread über "uvefmp4://"
+    QMutex m_indexedLock;
+    std::shared_ptr<const fmp4::IndexedFile> m_indexedFile;
+    static int openIndexedStream(void *self, char *uri, mpv_stream_cb_info *info);
+    quint64 m_fileGeneration = 0;      // zählt bei jeder neuen Datei hoch: späte Ergebnisse verwerfen
+    double m_mpvDuration = 0;          // von mpv gemeldet
+    double m_fragmentedDuration = 0;   // direkt gestartete Aufnahme: Länge aus dem letzten Stück, sonst 0
     double m_bufferedUntil = 0, m_subDelay = 0, m_audioDelay = 0;
     double m_abA = -1, m_abB = -1;
     bool m_subAutoSelect = false;

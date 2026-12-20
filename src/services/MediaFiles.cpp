@@ -81,6 +81,24 @@ bool isNetworkPath(const QString &path)
 #endif
 }
 
+bool isCloudMount(const QString &path)
+{
+    if (path.isEmpty() || isUrl(path)) return false;
+#ifdef Q_OS_WIN
+    // Direkt die Laufwerkswurzel fragen: QStorageInfo hält bei WinFsp-Laufwerken einen Unterordner für die Wurzel
+    // und liefert dann keinen Namen. rclone meldet "FUSE-rclone".
+    const QString native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+    QString root;
+    if (native.startsWith(QLatin1String("\\\\"))) root = native.section(QLatin1Char('\\'), 0, 3) + QLatin1Char('\\');   // \\server\share\ (UNC)
+    else if (native.size() >= 2 && native[1] == u':') root = native.left(2) + QLatin1Char('\\');
+    wchar_t fs[MAX_PATH + 1] = {};
+    if (!root.isEmpty() && GetVolumeInformationW(reinterpret_cast<const wchar_t *>(root.utf16()), nullptr, 0, nullptr, nullptr, nullptr, fs, MAX_PATH)
+        && QString::fromWCharArray(fs).contains(QLatin1String("rclone"), Qt::CaseInsensitive)) return true;
+#endif
+    // in einen Ordner eingebunden, oder Linux ("fuse.rclone")
+    return QStorageInfo(QFileInfo(path).absolutePath()).fileSystemType().toLower().contains("rclone");
+}
+
 QStringList parsePlaylistFile(const QString &file)
 {
     QStringList out;

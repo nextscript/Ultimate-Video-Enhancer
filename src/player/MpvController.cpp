@@ -1,9 +1,14 @@
 #include "MpvController.h"
+#include "FragmentedMp4.h"
 
 #include <mpv/client.h>
+#include <mpv/stream_cb.h>
 
 #include <QRegularExpression>
 #include <QDateTime>
+#include <QFile>
+#include <QFuture>
+#include <QtConcurrent>
 #include <cstring>
 #include <QDir>
 #include <QLocale>
@@ -99,7 +104,7 @@ struct NodeBuilder
 };
 
 // ---------------------------------------------------------------- Lebenszyklus
-MpvController::MpvController(QObject *parent) : QObject(parent) {}
+MpvController::MpvController(QObject *parent) : QObject(parent), m_directStartCheck(&fmp4::needsDirectStart) {}
 
 MpvController::~MpvController()
 {
@@ -170,6 +175,8 @@ bool MpvController::initialize(const QVariantMap &options, QString *error)
     // file-local-options gilt bis zum Ende der Datei, eine Wahl im Menü schaltet also nur die laufende Datei ein.
     mpv_hook_add(m_mpv, 0, "on_load", 0);
 
+    mpv_stream_cb_add_ro(m_mpv, "uvefmp4", this, &MpvController::openIndexedStream);
+
     mpv_set_wakeup_callback(m_mpv, &MpvController::wakeup, this);
 
     auto *diagTimer = new QTimer(this);
@@ -228,11 +235,14 @@ void MpvController::handleEvent(mpv_event *e)
         auto *hook = static_cast<mpv_event_hook *>(e->data);
         if (qstrcmp(hook->name, "on_load") == 0 && !m_subAutoSelect)
             mpv_set_property_string(m_mpv, "file-local-options/sid", "no");
-        mpv_hook_continue(m_mpv, hook->id);
+        if (qstrcmp(hook->name, "on_load") == 0) prepareFile(hook->id);
+        else mpv_hook_continue(m_mpv, hook->id);
         break;
     }
     case MPV_EVENT_START_FILE:
         m_loaded = false;
+        ++m_fileGeneration;
+        m_mpvDuration = m_fragmentedDuration = 0;
         setState(Opening);
         break;
     case MPV_EVENT_FILE_LOADED:
@@ -279,6 +289,78 @@ void MpvController::handleEvent(mpv_event *e)
     }
 }
 
+// mpv-Thread: liefert die zuletzt vorbereitete Aufnahme mit nachgebildetem Inhaltsverzeichnis
+int MpvController::openIndexedStream(void *ctx, char *, mpv_stream_cb_info *info)
+{
+    auto *self = static_cast<MpvController *>(ctx);
+    std::shared_ptr<const fmp4::IndexedFile> index;
+    {
+        QMutexLocker l(&self->m_indexedLock);
+        index = self->m_indexedFile;
+    }
+    if (!index) return MPV_ERROR_LOADING_FAILED;
+    using Reader = fmp4::IndexedFile::Reader;
+    auto reader = std::make_unique<Reader>(std::move(index));
+    if (!reader->open()) return MPV_ERROR_LOADING_FAILED;
+    info->cookie = reader.release();
+    info->read_fn = [](void *c, char *buf, uint64_t n) -> int64_t { return static_cast<Reader *>(c)->read(buf, qint64(qMin<uint64_t>(n, 1 << 30))); };
+    info->seek_fn = [](void *c, int64_t pos) -> int64_t { return static_cast<Reader *>(c)->seek(pos) ? pos : int64_t(MPV_ERROR_GENERIC); };
+    info->size_fn = [](void *c) -> int64_t { return static_cast<Reader *>(c)->size(); };
+    info->close_fn = [](void *c) { delete static_cast<Reader *>(c); };
+    info->cancel_fn = [](void *c) { static_cast<Reader *>(c)->cancel(); };
+    return 0;
+}
+
+// Vor dem Öffnen: Fragmentierte MP4 ohne Index auf einem Cloud-Laufwerk nicht erst ganz durchlesen, sondern mit
+// nachgebildetem Inhaltsverzeichnis öffnen ("path" bleibt der echte Pfad). Passt ihr Aufbau dafür nicht, liest FFmpeg sie der
+// Reihe nach; es kennt dann nur die schon gelesenen Stücke, deshalb kommt die Länge aus dem Dateiende.
+// Dateizugriffe laufen im Hintergrund; mpv wartet so lange im on_load-Hook. Wird der Controller vorher zerstört, entfällt die
+// Fortsetzung und mpv gibt den Hook selbst frei.
+void MpvController::prepareFile(quint64 hookId)
+{
+    const QString path = getProperty(QStringLiteral("path")).toString();
+    if (!fmp4::isCandidate(path)) {
+        mpv_hook_continue(m_mpv, hookId);
+        return;
+    }
+    struct Plan { bool direct = false; std::shared_ptr<const fmp4::IndexedFile> index; };
+    QtConcurrent::run([check = m_directStartCheck, path] {
+        Plan plan{check(path), nullptr};
+        if (plan.direct) plan.index = fmp4::IndexedFile::create(path);
+        return plan;
+    }).then(this, [this, hookId, path](const Plan &plan) {
+        if (!m_mpv) return;
+        {
+            QMutexLocker l(&m_indexedLock);
+            m_indexedFile = plan.index;
+        }
+        if (plan.index) {
+            mpv_set_property_string(m_mpv, "stream-open-filename", "uvefmp4://recording");
+            // FFmpeg soll beim Springen nur die Bildspur suchen. Sucht es den Ton einzeln, landet der am Anfang eines Abschnitts
+            // im vorherigen; dessen Bilder kämen dann nachträglich dazwischen und die Wiedergabe bliebe stehen.
+            mpv_set_property_string(m_mpv, "file-local-options/demuxer-lavf-o", "seek_streams_individually=0");
+        } else if (plan.direct) {
+            mpv_set_property_string(m_mpv, "file-local-options/demuxer-lavf-o", "fflags=+ignidx");
+            const quint64 generation = m_fileGeneration;
+            QtConcurrent::run([path] {
+                QFile f(path);
+                return f.open(QIODevice::ReadOnly) ? fmp4::duration(f) : 0.0;
+            }).then(this, [this, generation](double seconds) {
+                if (generation != m_fileGeneration || seconds <= 0) return;
+                m_fragmentedDuration = seconds;
+                updateDuration();
+            });
+        }
+        mpv_hook_continue(m_mpv, hookId);
+    });
+}
+
+void MpvController::updateDuration()
+{
+    m_duration = qMax(m_mpvDuration, m_fragmentedDuration);
+    emit durationChanged();
+}
+
 void MpvController::handlePropertyChange(const QString &name, const QVariant &v)
 {
     if (m_extraObserved.contains(name)) emit observedPropertyChanged(name, v);
@@ -286,8 +368,8 @@ void MpvController::handlePropertyChange(const QString &name, const QVariant &v)
         m_position = v.isValid() ? v.toDouble() : 0;
         emit positionChanged();
     } else if (name == "duration") {
-        m_duration = v.isValid() ? v.toDouble() : 0;
-        emit durationChanged();
+        m_mpvDuration = v.isValid() ? v.toDouble() : 0;
+        updateDuration();
     } else if (name == "pause") {
         m_paused = v.toBool();
         emit pausedChanged();
@@ -581,7 +663,11 @@ void MpvController::seek(double seconds, bool exact)
     command({"seek", QString::number(qMax(0.0, seconds), 'f', 3), exact ? "absolute+exact" : "absolute"});
 }
 void MpvController::seekRelative(double seconds) { command({"seek", QString::number(seconds, 'f', 3), "relative"}); }
-void MpvController::seekPercent(double percent) { command({"seek", QString::number(percent, 'f', 2), "absolute-percent"}); }
+void MpvController::seekPercent(double percent)
+{
+    if (m_fragmentedDuration > 0) { seek(m_duration * percent / 100); return; }   // mpv kennt die ganze Länge nicht
+    command({"seek", QString::number(percent, 'f', 2), "absolute-percent"});
+}
 void MpvController::frameStep() { command({"frame-step"}); }
 void MpvController::frameBackStep() { command({"frame-back-step"}); }
 void MpvController::setVolume(double v) { setProperty("volume", qBound(0.0, v, 150.0)); }

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.4 – 2026-12-20
+
+### Recordings on cloud drives start at once
+- Fragmented MP4 recordings (many small pieces, no index) on an rclone drive such as Google Drive were read completely
+  before the first picture. They now start right away without being converted or downloaded first. The real length is read
+  from the end of the file, so the timeline and the remembered position are correct.
+- Jumping to any position in such a file is direct as well: the player builds the missing index itself and finds the
+  position with a few small reads instead of loading the part in between. The file is not changed.
+- Explorer thumbnails of these files no longer load the whole file either.
+- Other files, and recordings on local disks, open as before.
+
 ## 1.3.3 – 2026-11-26
 
 - Stop audio playback as soon as the player window closes, including media waiting for the video renderer.

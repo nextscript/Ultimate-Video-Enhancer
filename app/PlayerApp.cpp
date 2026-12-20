@@ -4,6 +4,7 @@
 #include "core/AppSettings.h"
 #include "core/Logger.h"
 #include "core/SafeMode.h"
+#include "player/FragmentedMp4.h"
 #include "player/MpvController.h"
 #include "plugins/PluginManager.h"
 #include "rendering/ShaderChain.h"
@@ -44,6 +45,8 @@
 #include <QProcess>
 #include <QQuickWindow>
 #include <QSaveFile>
+#include <QFuture>
+#include <QtConcurrent>
 #include <QScreen>
 #include <QStandardPaths>
 
@@ -1045,6 +1048,15 @@ void PlayerApp::startPreload()
     if (!media::isUrl(path)) {
         if (!QFileInfo::exists(path)) return;
         m_preload = {n, path, 0, false};
+        if (fmp4::isCandidate(path) && media::isCloudMount(path)) {
+            // Vorab öffnet mpv ohne dateilokale Optionen und würde fragmentierte Aufnahmen ganz laden → erst beim Wechsel öffnen
+            QtConcurrent::run(&fmp4::needsDirectStart, path).then(this, [this, n, path](bool direct) {
+                if (direct || m_preload.index != n || m_preload.path != path || m_preload.appended || m_preload.requestId) return;
+                m_preload.appended = m_player->appendNext(path);
+                if (!m_preload.appended) m_preload = {};
+            });
+            return;
+        }
         m_preload.appended = m_player->appendNext(path);
         if (!m_preload.appended) m_preload = {};
         return;

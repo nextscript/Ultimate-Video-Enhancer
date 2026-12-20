@@ -4,6 +4,7 @@ param(
     [string]$QtDir = $(if ($env:QT_ROOT_DIR) { $env:QT_ROOT_DIR } else { "M:\LAPS\Qt\6.12.0\msvc2022_64" }),
     [string]$Makensis = "",
     [string]$Generator = "Visual Studio 18 2026",
+    [string]$BuildDir = "build",
     [switch]$SkipTests
 )
 $ErrorActionPreference = "Stop"
@@ -22,14 +23,14 @@ if (-not (Test-Path $Makensis)) { throw "makensis.exe nicht gefunden (Parameter 
 # 1) Build + Tests
 #    Ninja-Generatoren (Multi-Config) kennen kein -A; dann muss die Umgebung MSVC + ninja mitbringen (VsDevCmd.bat).
 if ($Generator -like 'Ninja*') {
-    cmake -S . -B build -G $Generator -DCMAKE_PREFIX_PATH="$QtDir" | Out-Null
+    cmake -S . -B $BuildDir -G $Generator -DCMAKE_PREFIX_PATH="$QtDir" | Out-Null
 } else {
-    cmake -S . -B build -G $Generator -A x64 -DCMAKE_PREFIX_PATH="$QtDir" | Out-Null
+    cmake -S . -B $BuildDir -G $Generator -A x64 -DCMAKE_PREFIX_PATH="$QtDir" | Out-Null
 }
-cmake --build build --config Release --parallel
+cmake --build $BuildDir --config Release --parallel
 if ($LASTEXITCODE -ne 0) { throw "Build fehlgeschlagen" }
 if (-not $SkipTests) {
-    ctest --test-dir build -C Release --output-on-failure
+    ctest --test-dir $BuildDir -C Release --output-on-failure
     if ($LASTEXITCODE -ne 0) { throw "Tests fehlgeschlagen – kein Release" }
 }
 
@@ -39,7 +40,7 @@ if (-not $SkipTests) {
 #    (0xC0000139 beim Start). Details und Rueckweg (.orig) in scripts\fix-qtwebengine-abi.ps1.
 & "$PSScriptRoot\fix-qtwebengine-abi.ps1" -QtDir $QtDir -Apply
 #    Ninja Multi-Config legt die Ausgaben in bin\Release ab, VS-Generator direkt in bin.
-$bin = if (Test-Path "build\bin\Release\UVEPlayer.exe") { "build\bin\Release" } else { "build\bin" }
+$bin = if (Test-Path "$BuildDir\bin\Release\UVEPlayer.exe") { "$BuildDir\bin\Release" } else { "$BuildDir\bin" }
 $stage = Join-Path $root "release\stage"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage, "$stage\mpv", "$stage\tools\yt-dlp", "$stage\plugins\uve", "$stage\docs" | Out-Null

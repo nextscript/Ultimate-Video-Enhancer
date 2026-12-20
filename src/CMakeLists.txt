@@ -5,6 +5,7 @@ add_library(uvecore STATIC
     core/SafeMode.cpp core/SafeMode.h
     core/Translation.cpp core/Translation.h
     player/MpvController.cpp player/MpvController.h
+    player/FragmentedMp4.cpp player/FragmentedMp4.h
     player/MpvVideoItem.cpp player/MpvVideoItem.h
     plugins/PluginApi.h
     plugins/PluginManifest.cpp plugins/PluginManifest.h

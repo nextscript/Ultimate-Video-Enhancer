@@ -217,6 +217,7 @@ constexpr DWORD kWaitLimitMs = 15000;     // GetThumbnail wartet höchstens so l
 struct ThumbJob {
     std::string url;
     UINT cx = 256;
+    bool directStart = false;   // fragmentierte MP4 nicht erst ganz durchlesen (Cloud-Laufwerk)
     std::unique_ptr<StreamChannel> channel;   // nur bei Zugriff über IStream
     HANDLE finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::mutex lock;
@@ -253,6 +254,31 @@ struct WakeCtx { HANDLE ev; };
 void onWakeup(void *p) { SetEvent(static_cast<WakeCtx *>(p)->ev); }
 void onRenderUpdate(void *p) { SetEvent(static_cast<WakeCtx *>(p)->ev); }
 
+// Laufwerk mit rclone eingebunden (Google Drive u. a.)?
+bool isCloudMount(const std::wstring &path)
+{
+    const auto isRclone = [](const wchar_t *root) {
+        wchar_t fs[MAX_PATH + 1] = {};
+        return GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, nullptr, fs, MAX_PATH) && StrStrIW(fs, L"rclone");
+    };
+    // Laufwerksbuchstabe direkt: GetVolumePathNameW liefert bei WinFsp-Laufwerken einen Unterordner statt der Wurzel
+    if (path.size() > 2 && path[1] == L':' && isRclone((path.substr(0, 2) + L"\\").c_str())) return true;
+    wchar_t root[MAX_PATH + 1] = {};
+    return GetVolumePathNameW(path.c_str(), root, MAX_PATH) && isRclone(root);
+}
+
+// MP4-Familie ("ftyp" am Anfang)? Bei anderen Formaten würde ignidx den Sprung auf 10 % verhindern.
+// Nur auf dem Thread aufrufen, dem der Stream gehört; mpv springt beim Öffnen selbst an den Anfang.
+bool isMp4(IStream *stream)
+{
+    char head[8] = {};
+    ULONG got = 0;
+    LARGE_INTEGER zero{};
+    if (FAILED(stream->Seek(zero, STREAM_SEEK_SET, nullptr)) || FAILED(stream->Read(head, sizeof head, &got))) return false;
+    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    return got == sizeof head && std::memcmp(head + 4, "ftyp", 4) == 0;
+}
+
 // Läuft im Worker-Thread (ohne COM). Gibt das Ergebnis per job.deliver() ab, bevor mpv aufgeräumt wird.
 void renderThumbnail(ThumbJob &job)
 {
@@ -272,6 +298,7 @@ void renderThumbnail(ThumbJob &job)
         {"save-position-on-quit", "no"}, {"network-timeout", "5"},
     };
     for (auto &o : opts) m.set_option_string(h, o[0], o[1]);
+    if (job.directStart) m.set_option_string(h, "demuxer-lavf-o", "fflags=+ignidx");
     if (m.initialize(h) < 0) {
         job.deliver(E_FAIL, nullptr);
         m.terminate_destroy(h);
@@ -486,6 +513,8 @@ public:
             return E_OUTOFMEMORY;
         }
         if (!job->finished) return E_OUTOFMEMORY;
+        // ohne Pfad ist das Laufwerk unbekannt: vorsichtshalber ebenso
+        job->directStart = (m_path.empty() || isCloudMount(m_path)) && isMp4(m_stream);
         return runThumbnailJob(job, phbmp);
     }
 

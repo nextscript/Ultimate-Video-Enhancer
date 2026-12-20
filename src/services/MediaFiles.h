@@ -18,6 +18,8 @@ bool isSubtitleFile(const QString &path);
 bool isPlaylistFile(const QString &path);
 // Lokaler Pfad auf einem Netzlaufwerk (UNC, verbundenes Laufwerk, NFS/SMB/FUSE-Mount)
 bool isNetworkPath(const QString &path);
+// Mit rclone eingebundenes Laufwerk (Google Drive, OneDrive, …); meldet sich in Windows als lokale Festplatte
+bool isCloudMount(const QString &path);
 
 // Dateien, Ordner (rekursiv, natürlich sortiert), Wiedergabelisten und URLs zu Einträgen auflösen
 QStringList expand(const QStringList &inputs);
