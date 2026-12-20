@@ -3,7 +3,7 @@
 // @name:de      Ultimate Video Enhancer (Schärfe, HDR, Farben)
 // @namespace    gvf
 // @author       Freak288
-// @version      1.18.3
+// @version      1.18.4
 // @description  Instantly improve every video on any website. Adds real-time sharpening, HDR boost, better colors and contrast to all HTML5 videos.
 // @description:de  Verbessert sofort jedes Video auf jeder Website. Fügt Schärfe, HDR, bessere Farben und Kontrast in Echtzeit hinzu – für alle HTML5-Videos.
 // @match        *://*/*
@@ -17571,7 +17571,7 @@ const fileInput = document.createElement('input');
 
                 defaults = {
                     baseOtp: true, notify: true, darkMoody: true, tealOrange: false, vibrantSat: false,
-                    sl: 1.3, sr: -1.1, bl: 0.3, wl: 0.2, dn: 0.0,
+                    sl: 1.6, sr: 1.0, bl: -1.4, wl: 0.9, dn: 0.0,
                     edge: 0.0,
                     hdr: 0.0, profile: 'off',
                     renderMode: 'svg',
@@ -17591,8 +17591,8 @@ const fileInput = document.createElement('input');
 
                 defaults = {
                     baseOtp: true, notify: true, darkMoody: true, tealOrange: false, vibrantSat: false,
-                    sl: 1.0, sr: 0.5, bl: 1.2, wl: 0.2, dn: 0.0,
-                    edge: 0.1,
+                    sl: 1.6, sr: 1.0, bl: -1.4, wl: 0.9, dn: 0.0,
+                    edge: 0.0,
                     hdr: 0.0, profile: 'user',
                     renderMode: 'svg',
             lutProfile: 'none',
